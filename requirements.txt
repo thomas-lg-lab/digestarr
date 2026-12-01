@@ -20,7 +20,7 @@ pydantic==2.14.4
     # via digestarr (pyproject.toml)
 pydantic-core==2.50.5
     # via pydantic
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via digestarr (pyproject.toml)
 requests==2.34.2
     # via

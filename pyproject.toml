@@ -20,7 +20,7 @@ dependencies = [
     "requests>=2.34.2,<3.0.0",
     "APScheduler>=3.11.3,<4.0.0",
     "discord-webhook>=1.4.1,<2.0.0",
-    "pyyaml>=6.0.3,<7.0.0",
+    "pyyaml>=6.0.4,<7.0.0",
     "pydantic>=2.14.4,<3.0.0",
 ]
 
@@ -30,7 +30,7 @@ dev = [
     "pip-tools>=7.7.0",
     "mypy>=2.4.1",
     "types-requests>=2.33.0.20261030",
-    "types-PyYAML>=6.0.12.20261113",
+    "types-PyYAML>=6.0.12.20261122",
     "ruff>=0.17.6",
     "black>=26.10.1",
     "pytest>=9.2.0",
