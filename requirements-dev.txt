@@ -79,7 +79,7 @@ pytest-mock==3.17.0
     # via digestarr (pyproject.toml)
 pytokens==0.4.1
     # via black
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via digestarr (pyproject.toml)
 requests==2.34.2
     # via
