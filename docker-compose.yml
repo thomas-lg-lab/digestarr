@@ -1,6 +1,6 @@
 services:
   app:
-    image: ghcr.io/thomas-lg-lab/digestarr:latest
+    image: ghcr.io/thomas-lg-lab/digestarr:latest@sha256:8ba299243851c4d8d4622f060e8d67debb338251b7b1b91c6f7544e6997623cb
     container_name: digestarr
     volumes:
       - ./configs:/app/configs:rw
