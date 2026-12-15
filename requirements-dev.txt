@@ -86,7 +86,7 @@ requests==2.34.2
     # via
     #   digestarr (pyproject.toml)
     #   discord-webhook
-ruff==0.17.6
+ruff==0.17.7
     # via digestarr (pyproject.toml)
 setuptools-scm==10.3.4
     # via digestarr (pyproject.toml)
