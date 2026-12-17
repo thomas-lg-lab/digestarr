@@ -26,13 +26,13 @@ coverage==7.18.0
     # via pytest-cov
 discord-webhook==1.4.1
     # via digestarr (pyproject.toml)
-idna==3.21
+idna==3.22
     # via requests
 iniconfig==2.3.1
     # via pytest
 librt==0.17.0
     # via mypy
-mypy==2.4.1
+mypy==2.5.0
     # via digestarr (pyproject.toml)
 mypy-extensions==1.2.0
     # via
@@ -53,7 +53,7 @@ pathspec==1.1.1
     #   mypy
 pip-tools==7.7.0
     # via digestarr (pyproject.toml)
-platformdirs==4.14.10
+platformdirs==4.15.1
     # via black
 pluggy==1.7.0
     # via
@@ -80,7 +80,7 @@ pytest-mock==3.17.0
     # via digestarr (pyproject.toml)
 pytokens==0.4.1
     # via black
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via digestarr (pyproject.toml)
 requests==2.34.2
     # via
@@ -90,7 +90,7 @@ ruff==0.17.7
     # via digestarr (pyproject.toml)
 setuptools-scm==10.3.4
     # via digestarr (pyproject.toml)
-types-pyyaml==6.0.12.20261206
+types-pyyaml==6.0.12.20261216
     # via digestarr (pyproject.toml)
 types-requests==2.33.0.20261030
     # via digestarr (pyproject.toml)
@@ -104,7 +104,7 @@ typing-inspection==0.4.5
     # via pydantic
 tzlocal==5.4.5
     # via apscheduler
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   requests
     #   types-requests
