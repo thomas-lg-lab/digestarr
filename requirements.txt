@@ -6,7 +6,7 @@
 #
 annotated-types==0.8.0
     # via pydantic
-apscheduler==3.11.3
+apscheduler==3.11.4
     # via digestarr (pyproject.toml)
 certifi==2026.11.20
     # via requests
@@ -14,7 +14,7 @@ charset-normalizer==3.5.3
     # via requests
 discord-webhook==1.4.1
     # via digestarr (pyproject.toml)
-idna==3.21
+idna==3.22
     # via requests
 pydantic==2.14.4
     # via digestarr (pyproject.toml)
@@ -35,5 +35,5 @@ typing-inspection==0.4.5
     # via pydantic
 tzlocal==5.4.5
     # via apscheduler
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
