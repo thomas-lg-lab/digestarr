@@ -32,7 +32,7 @@ iniconfig==2.3.1
     # via pytest
 librt==0.17.0
     # via mypy
-mypy==2.4.1
+mypy==2.5.0
     # via digestarr (pyproject.toml)
 mypy-extensions==1.2.0
     # via
@@ -80,17 +80,17 @@ pytest-mock==3.17.0
     # via digestarr (pyproject.toml)
 pytokens==0.4.1
     # via black
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via digestarr (pyproject.toml)
 requests==2.34.2
     # via
     #   digestarr (pyproject.toml)
     #   discord-webhook
-ruff==0.17.7
+ruff==0.17.8
     # via digestarr (pyproject.toml)
 setuptools-scm==10.3.4
     # via digestarr (pyproject.toml)
-types-pyyaml==6.0.12.20261206
+types-pyyaml==6.0.12.20261220
     # via digestarr (pyproject.toml)
 types-requests==2.33.0.20261030
     # via digestarr (pyproject.toml)
