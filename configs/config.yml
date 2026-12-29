@@ -112,6 +112,11 @@ media_server_id: ${MEDIA_SERVER_ID}
 # Default: plex
 media_server_type: ${MEDIA_SERVER_TYPE}
 
+# Tracearr's id of that server, only needed when Tracearr covers several servers of that type
+# Listed by GET /api/v2/public/servers on your Tracearr
+# Default: None
+tracearr_server_id: ${TRACEARR_SERVER_ID}
+
 # Logging level
 # Default: INFO
 log_level: ${LOG_LEVEL}

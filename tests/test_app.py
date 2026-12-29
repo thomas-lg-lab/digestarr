@@ -1261,12 +1261,14 @@ class TestBuildMediaSource:
                 tracearr_api_key="trr_pub_x",
                 media_server_id="abc",
                 media_server_type="jellyfin",
+                tracearr_server_id="srv-1",
             )
         )
 
         assert isinstance(source, src_app.TracearrClient)
         assert source.base_url == "http://tracearr:3000"
         assert source.preferred_server_type == "jellyfin"
+        assert source.preferred_server_id == "srv-1"
 
     @pytest.mark.unit
     def test_warns_when_tracearr_has_no_media_server_id(self, caplog):

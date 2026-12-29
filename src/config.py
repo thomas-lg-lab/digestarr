@@ -22,6 +22,7 @@ class ConfigInput(TypedDict, total=False):
     media_server_url: str
     media_server_id: str | None
     media_server_type: str
+    tracearr_server_id: str | None
     run_once: bool
     log_level: str
     initial_batch_size: int | None
@@ -308,6 +309,10 @@ class Config(BaseModel):
             f"servers ({', '.join(_VALID_MEDIA_SERVER_TYPES)})"
         ),
     )
+    tracearr_server_id: str | None = Field(
+        None,
+        description="Tracearr id of the server media_server_url points at, when several share media_server_type",
+    )
 
     # Execution Mode (Optional)
     run_once: bool = Field(False, description="Set to true for one-shot execution instead of scheduled")
@@ -437,6 +442,26 @@ class Config(BaseModel):
                     "value in config.yml."
                 )
 
+        return self
+
+    @model_validator(mode="after")
+    def warn_media_server_type_left_to_default(self) -> Config:
+        """
+        Warn when the links point at a custom server whose type was never stated.
+
+        The plex default would then keep the Plex copy of every shared title, whose
+        links cannot open on a Jellyfin or Emby server.
+        """
+        if (
+            self.media_source == MEDIA_SOURCE_TRACEARR
+            and "media_server_type" not in self.model_fields_set
+            and "plex" not in self.media_server_url.lower()
+        ):
+            logger.warning(
+                "media_server_url is set but media_server_type is not, so 'plex' is assumed; if the "
+                "URL is a Jellyfin or Emby server, set media_server_type or links to titles shared "
+                "between servers will not open"
+            )
         return self
 
     @model_validator(mode="after")

@@ -60,6 +60,7 @@ def _build_media_source(config: Config) -> MediaSourceClient:
             base_url=config.tracearr_url,
             api_key=config.tracearr_api_key,
             preferred_server_type=config.media_server_type,
+            preferred_server_id=config.tracearr_server_id,
         )
 
     return TautulliClient(

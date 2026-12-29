@@ -1199,3 +1199,20 @@ class TestMediaServerType:
         """A typo would otherwise silently keep the wrong server's copies."""
         with pytest.raises(ValidationError, match="media_server_type must be one of"):
             self._config(media_server_type="kodi")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("kwargs", "warns"),
+        [
+            ({"media_server_url": "http://jellyfin:8096"}, True),
+            ({"media_server_url": "http://jellyfin:8096", "media_server_type": "jellyfin"}, False),
+            ({"media_server_url": "http://plex:32400"}, False),
+            ({}, False),
+        ],
+    )
+    def test_warns_when_a_custom_url_leaves_the_type_to_its_default(self, caplog, kwargs, warns):
+        """An install predating the setting would otherwise lose its Jellyfin links silently."""
+        with caplog.at_level(logging.WARNING):
+            self._config(**kwargs)
+
+        assert ("media_server_type is not" in caplog.text) is warns
