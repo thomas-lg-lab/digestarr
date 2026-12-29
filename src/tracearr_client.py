@@ -53,8 +53,10 @@ class TracearrLibraryItem(BaseModel):
     media_type: str
     title: str
     added_at: str
+    server_id: str | None = None
     server_type: str | None = None
     year: int | None = None
+    # Canonical id: the same title on two servers shares it, unlike the rating keys.
     media_id: str | None = None
     rating_key: str | None = None
     parent_rating_key: str | None = None
@@ -84,6 +86,8 @@ class TracearrHistoryRow(BaseModel):
     # digest reports; progress_ms would instead be a position in the file.
     duration_ms: int | None = None
     server_type: str | None = None
+    media_id: str | None = None
+    show_media_id: str | None = None
     rating_key: str | None = None
     grandparent_rating_key: str | None = None
     user: TracearrHistoryUser | None = None
@@ -92,7 +96,13 @@ class TracearrHistoryRow(BaseModel):
 class TracearrClient:
     """Reads recently added media from a Tracearr instance's public API."""
 
-    def __init__(self, base_url: str, api_key: str, server_id: str | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        server_id: str | None = None,
+        preferred_server_type: str = "plex",
+    ):
         """
         Initialize the Tracearr client.
 
@@ -100,10 +110,13 @@ class TracearrClient:
             base_url: Base URL of the Tracearr instance
             api_key: Public API token (trr_pub_...)
             server_id: Optional media server id, to scope a multi-server instance
+            preferred_server_type: Server type whose copy is kept when a title is on
+                several servers; the one the links point at
         """
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.server_id = server_id
+        self.preferred_server_type = preferred_server_type
         # Enrichment caches, keyed by media id. Scoped to the client instance so a
         # scheduled run starts fresh rather than serving a stale library shape.
         self._show_cache: dict[str, dict[str, Any]] = {}
@@ -283,8 +296,13 @@ class TracearrClient:
         covered_shows = {r.grandparent_rating_key for r in episodes if r.grandparent_rating_key}
         covered_seasons = {r.parent_rating_key for r in episodes if r.parent_rating_key}
 
+        # Only after the covered sets are built: a server whose episodes are dropped
+        # here can still have its show row in the window, which must stay covered.
+        unique_rows = self._drop_copies_on_other_servers(rows)
+        episodes = [r for r in unique_rows if r.media_type == "episode"]
+
         items: list[MediaItem] = []
-        for row in rows:
+        for row in unique_rows:
             if row.media_type == "episode":
                 continue
             if row.media_type == "show" and row.rating_key in covered_shows:
@@ -308,6 +326,31 @@ class TracearrClient:
         return items
 
     # ---------------------------------------------------------------- grouping
+
+    def _drop_copies_on_other_servers(self, rows: list[TracearrLibraryItem]) -> list[TracearrLibraryItem]:
+        """
+        Keep a single server's rows for each title present on several servers.
+
+        Several rows of one title on the *same* server (an HD and a 4K library) are all
+        kept: picking one per title could split a season between the two libraries.
+
+        Args:
+            rows: Rows from every server
+
+        Returns:
+            The rows to report, in their original order
+        """
+
+        def server_rank(row: TracearrLibraryItem) -> tuple[bool, str, str]:
+            return (row.server_type != self.preferred_server_type, row.server_type or "", row.server_id or "")
+
+        kept_server: dict[str, tuple[bool, str, str]] = {}
+        for row in rows:
+            if row.media_id:
+                rank = server_rank(row)
+                kept_server[row.media_id] = min(rank, kept_server.get(row.media_id, rank))
+
+        return [r for r in rows if not r.media_id or server_rank(r) == kept_server[r.media_id]]
 
     def _group_episodes(self, episodes: list[TracearrLibraryItem]) -> list[MediaItem]:
         """
@@ -672,24 +715,37 @@ class TracearrClient:
 
         titles: dict[str, TitlePlays] = {}
         users: dict[str, UserPlays] = {}
+        link_ranks: dict[str, tuple[bool, bool, bool]] = {}
         total_watch_time_ms = 0
+
+        # Resolved up front so that a play recorded without a canonical id still joins
+        # the other plays of its title.
+        canonical_ids: dict[str, str] = {}
+        for row in rows:
+            media_id = row.show_media_id if row.media_type == "episode" and row.show_title else row.media_id
+            if media_id:
+                canonical_ids[_title_bucket(row)[0]] = media_id
 
         for row in rows:
             watched_ms = max(0, row.duration_ms or 0)
             total_watch_time_ms += watched_ms
 
-            key, label, rating_key = _title_bucket(row)
+            server_key, label, rating_key = _title_bucket(row)
+            key = canonical_ids.get(server_key, server_key)
             title_entry = titles.get(key)
             if title_entry is None:
                 title_entry = TitlePlays(title=label, plays=0, watch_time_ms=0)
                 titles[key] = title_entry
-            # Taken from whichever row first carries them rather than from the first
-            # row alone: a bucket whose earliest play reports no server type would
-            # otherwise be linked as Plex, which is the default the notifier assumes.
-            if rating_key and "rating_key" not in title_entry:
-                title_entry["rating_key"] = rating_key
-            if row.server_type and "server_type" not in title_entry:
-                title_entry["server_type"] = row.server_type
+            # Both come from the same row, since a rating key only means something on its
+            # own server. A row without a server type ranks low: the notifier would link
+            # it as Plex, the default it assumes.
+            link_rank = (not rating_key, not row.server_type, row.server_type != self.preferred_server_type)
+            if key not in link_ranks or link_rank < link_ranks[key]:
+                link_ranks[key] = link_rank
+                if rating_key:
+                    title_entry["rating_key"] = rating_key
+                if row.server_type:
+                    title_entry["server_type"] = row.server_type
             title_entry["plays"] += 1
             title_entry["watch_time_ms"] += watched_ms
 

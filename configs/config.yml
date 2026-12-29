@@ -107,6 +107,11 @@ media_server_url: ${MEDIA_SERVER_URL}
 # Default: auto-detected, but only when media_source is tautulli
 media_server_id: ${MEDIA_SERVER_ID}
 
+# Which server media_server_url points at: plex, jellyfin or emby
+# When Tracearr covers several servers, a title they share is reported once, from this one
+# Default: plex
+media_server_type: ${MEDIA_SERVER_TYPE}
+
 # Logging level
 # Default: INFO
 log_level: ${LOG_LEVEL}

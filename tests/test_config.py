@@ -1175,3 +1175,27 @@ class TestIncludePlayStats:
 
         assert config.include_play_stats is True
         assert "Play stats section enabled" in caplog.text
+
+
+class TestMediaServerType:
+    """media_server_type names the server the links point at."""
+
+    @staticmethod
+    def _config(**kwargs):
+        return Config(media_source="tracearr", tracearr_url="http://tracearr:3000", tracearr_api_key="k", **kwargs)
+
+    @pytest.mark.unit
+    def test_defaults_to_plex(self):
+        """Matches the default media_server_url, which is Plex's."""
+        assert self._config().media_server_type == "plex"
+
+    @pytest.mark.unit
+    def test_is_normalised(self):
+        """Case and stray spaces are forgiven, as for media_source."""
+        assert self._config(media_server_type=" Jellyfin ").media_server_type == "jellyfin"
+
+    @pytest.mark.unit
+    def test_unknown_type_is_rejected(self):
+        """A typo would otherwise silently keep the wrong server's copies."""
+        with pytest.raises(ValidationError, match="media_server_type must be one of"):
+            self._config(media_server_type="kodi")

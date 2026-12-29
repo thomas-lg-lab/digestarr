@@ -21,6 +21,7 @@ class ConfigInput(TypedDict, total=False):
     discord_webhook_url: str | None
     media_server_url: str
     media_server_id: str | None
+    media_server_type: str
     run_once: bool
     log_level: str
     initial_batch_size: int | None
@@ -42,6 +43,7 @@ REQUIRED_FIELDS = {"media_source", "tautulli_url", "tautulli_api_key", "tracearr
 MEDIA_SOURCE_TAUTULLI = "tautulli"
 MEDIA_SOURCE_TRACEARR = "tracearr"
 _VALID_MEDIA_SOURCES = [MEDIA_SOURCE_TAUTULLI, MEDIA_SOURCE_TRACEARR]
+_VALID_MEDIA_SERVER_TYPES = ["plex", "jellyfin", "emby"]
 _REQUIRED_BY_SOURCE = {
     MEDIA_SOURCE_TAUTULLI: {"tautulli_url", "tautulli_api_key"},
     MEDIA_SOURCE_TRACEARR: {"tracearr_url", "tracearr_api_key"},
@@ -299,6 +301,13 @@ class Config(BaseModel):
         None,
         description="Media server identifier; required for Plex links, optional for Jellyfin and Emby",
     )
+    media_server_type: str = Field(
+        "plex",
+        description=(
+            "Server media_server_url points at, whose copy is kept when a title is on several "
+            f"servers ({', '.join(_VALID_MEDIA_SERVER_TYPES)})"
+        ),
+    )
 
     # Execution Mode (Optional)
     run_once: bool = Field(False, description="Set to true for one-shot execution instead of scheduled")
@@ -353,6 +362,15 @@ class Config(BaseModel):
         description="Interface the health endpoint binds to; loopback keeps it unreachable from the network",
     )
     health_port: int = Field(8080, description="Port for the health endpoint", ge=1, le=65535)
+
+    @field_validator("media_server_type")
+    @classmethod
+    def validate_media_server_type(cls, v: str) -> str:
+        """Normalise the media server type and reject unknown ones."""
+        candidate = v.strip().lower()
+        if candidate not in _VALID_MEDIA_SERVER_TYPES:
+            raise ValueError(f"media_server_type must be one of {_VALID_MEDIA_SERVER_TYPES}, got '{v}'")
+        return candidate
 
     @field_validator("log_level")
     @classmethod

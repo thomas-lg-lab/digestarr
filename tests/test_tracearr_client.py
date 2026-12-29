@@ -1015,6 +1015,8 @@ def _play(
     grandparent_rating_key=None,
     year=None,
     server_type="plex",
+    media_id=None,
+    show_media_id=None,
 ):
     """Build a /history row in the shape Tracearr returns."""
     return {
@@ -1025,6 +1027,8 @@ def _play(
         "year": year,
         "duration_ms": duration_ms,
         "server_type": server_type,
+        "media_id": media_id,
+        "show_media_id": show_media_id,
         "rating_key": rating_key,
         "grandparent_rating_key": grandparent_rating_key,
         "started_at": _iso(started or datetime.now(UTC)),
@@ -1335,3 +1339,110 @@ class TestPlayStats:
 
         assert stats["top_titles"][0]["server_type"] == "jellyfin"
         assert stats["top_titles"][0]["rating_key"] == "77"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("preferred", "rating_key"), [("plex", "77"), ("jellyfin", "jf-show")])
+    def test_a_show_watched_on_two_servers_is_one_line(self, monkeypatch, preferred, rating_key):
+        """Plays add up, and the link's key and type both belong to the preferred server."""
+        episode = {"media_type": "episode", "show_title": "Severance"}
+        rows = [
+            _play(**episode, server_type="jellyfin", grandparent_rating_key="jf-show", show_media_id=SHOW_ID),
+            _play(**episode, server_type="plex", grandparent_rating_key="77", show_media_id=SHOW_ID),
+            _play(**episode, server_type="plex", grandparent_rating_key="77", show_media_id=None),
+        ]
+        client = _client(HistoryTransport([_page(rows)]), monkeypatch, preferred_server_type=preferred)
+
+        titles = client.get_play_stats(_cutoff())["top_titles"]
+
+        assert len(titles) == 1
+        assert titles[0]["plays"] == 3
+        assert (titles[0]["server_type"], titles[0]["rating_key"]) == (preferred, rating_key)
+
+    @pytest.mark.unit
+    def test_episodes_without_a_show_title_do_not_merge_through_their_show_id(self, monkeypatch):
+        """The line would carry one episode's title for the plays of several."""
+        rows = [
+            _play(media_title=f"Episode {n}", media_type="episode", media_id=f"ep-{n}", show_media_id=SHOW_ID)
+            for n in (1, 2)
+        ]
+        client = _client(HistoryTransport([_page(rows)]), monkeypatch)
+
+        assert len(client.get_play_stats(_cutoff())["top_titles"]) == 2
+
+
+def _on(server_type, row, server_id=None):
+    return {**row, "server_type": server_type, "server_id": server_id or f"srv-{server_type}"}
+
+
+def _movie(rating_key, media_id, title="Inception"):
+    return {
+        "media_type": "movie",
+        "title": title,
+        "added_at": _iso(datetime.now(UTC) - timedelta(days=1)),
+        "media_id": media_id,
+        "rating_key": rating_key,
+    }
+
+
+class TestSeveralServers:
+    """A title present on several servers is reported once."""
+
+    @staticmethod
+    def _items(monkeypatch, rows, **kwargs):
+        transport = FakeTransport(
+            [{"data": rows, "meta": {}}], media={SHOW_ID: {"id": SHOW_ID, "title": "Severance", "year": 2022}}
+        )
+        return _client(transport, monkeypatch, **kwargs).get_items_added_since(_cutoff())
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("preferred", "rating_key"), [("plex", "10"), ("jellyfin", "jf-10")])
+    def test_a_shared_movie_is_kept_from_the_preferred_server(self, monkeypatch, preferred, rating_key):
+        """The copy kept is the one the links can point at, whatever the feed order."""
+        rows = [_on("jellyfin", _movie("jf-10", "m-1")), _on("plex", _movie("10", "m-1"))]
+
+        items = self._items(monkeypatch, rows, preferred_server_type=preferred)
+
+        assert [(i["server_type"], i["rating_key"]) for i in items] == [(preferred, rating_key)]
+
+    @pytest.mark.unit
+    def test_a_movie_on_one_server_only_is_kept(self, monkeypatch):
+        """Being absent from the preferred server does not hide a title."""
+        rows = [_on("jellyfin", _movie("jf-11", "m-2")), _on("plex", _movie("10", "m-1"))]
+
+        assert {i["rating_key"] for i in self._items(monkeypatch, rows)} == {"jf-11", "10"}
+
+    @pytest.mark.unit
+    def test_unidentified_titles_are_never_merged(self, monkeypatch):
+        """Without a canonical id there is nothing to tell two titles are the same."""
+        rows = [_on("jellyfin", _movie("jf-10", None)), _on("plex", _movie("10", None))]
+
+        assert len(self._items(monkeypatch, rows)) == 2
+
+    @pytest.mark.unit
+    def test_copies_on_the_same_server_are_left_alone(self, monkeypatch):
+        """An HD and a 4K library on one server keep reporting as they did."""
+        rows = [_on("plex", _movie("10", "m-1")), _on("plex", _movie("11", "m-1"))]
+
+        assert len(self._items(monkeypatch, rows)) == 2
+
+    @pytest.mark.unit
+    def test_two_servers_of_the_same_type_are_merged(self, monkeypatch):
+        """The server id settles it when the type cannot."""
+        rows = [_on("plex", _movie("10", "m-1"), "srv-b"), _on("plex", _movie("99", "m-1"), "srv-a")]
+
+        assert [i["rating_key"] for i in self._items(monkeypatch, rows)] == ["99"]
+
+    @pytest.mark.unit
+    def test_a_shared_season_is_one_entry_despite_the_other_servers_show_row(self, monkeypatch):
+        """Only Jellyfin's show row is in the window; it must not resurface on its own."""
+        now = datetime.now(UTC) - timedelta(days=1)
+        show_row = {**_movie("jf-show", SHOW_ID, title="Severance"), "media_type": "show"}
+        rows = [_on("jellyfin", show_row)]
+        for n in (1, 2):
+            added = now - timedelta(minutes=n)
+            rows.append(_on("jellyfin", _episode(f"jf-{n}", f"ep-{n}", added, "jf-season", "jf-show")))
+            rows.append(_on("plex", _episode(str(n), f"ep-{n}", added)))
+
+        items = self._items(monkeypatch, rows)
+
+        assert [(i["media_type"], i["server_type"], i["rating_key"]) for i in items] == [("season", "plex", "2982")]
