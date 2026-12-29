@@ -18,7 +18,7 @@ requires-python = ">=3.14"
 # requirements-dev.txt are compiled from here by scripts/compile-deps.sh.
 dependencies = [
     "requests>=2.34.2,<3.0.0",
-    "APScheduler>=3.11.3,<4.0.0",
+    "APScheduler>=3.11.4,<4.0.0",
     "discord-webhook>=1.4.1,<2.0.0",
     "pyyaml>=6.0.5,<7.0.0",
     "pydantic>=2.14.4,<3.0.0",
@@ -30,7 +30,7 @@ dev = [
     "pip-tools>=7.7.0",
     "mypy>=2.5.0",
     "types-requests>=2.33.0.20261030",
-    "types-PyYAML>=6.0.12.20261217",
+    "types-PyYAML>=6.0.12.20261223",
     "ruff>=0.17.8",
     "black>=26.12.0",
     "pytest>=9.2.0",
