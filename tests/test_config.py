@@ -1175,3 +1175,45 @@ class TestIncludePlayStats:
 
         assert config.include_play_stats is True
         assert "Play stats section enabled" in caplog.text
+
+
+class TestMediaServerType:
+    """media_server_type names the server the links point at."""
+
+    @staticmethod
+    def _config(**kwargs):
+        return Config(media_source="tracearr", tracearr_url="http://tracearr:3000", tracearr_api_key="k", **kwargs)
+
+    @pytest.mark.unit
+    def test_defaults_to_jellyfin(self):
+        """Unlike media_server_url, whose default is Plex's."""
+        assert self._config().media_server_type == "jellyfin"
+
+    @pytest.mark.unit
+    def test_is_normalised(self):
+        """Case and stray spaces are forgiven, as for media_source."""
+        assert self._config(media_server_type=" Plex ").media_server_type == "plex"
+
+    @pytest.mark.unit
+    def test_unknown_type_is_rejected(self):
+        """A typo would otherwise silently keep the wrong server's copies."""
+        with pytest.raises(ValidationError, match="media_server_type must be one of"):
+            self._config(media_server_type="kodi")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("kwargs", "warns"),
+        [
+            ({}, True),
+            ({"media_server_url": "http://10.0.0.2:32400"}, True),
+            ({"media_server_url": "http://emby:8096"}, True),
+            ({"media_server_type": "plex"}, False),
+            ({"media_server_url": "http://jellyfin:8096"}, False),
+        ],
+    )
+    def test_warns_when_the_url_may_not_be_the_default_type(self, caplog, kwargs, warns):
+        """An install predating the setting would otherwise lose its Plex or Emby links silently."""
+        with caplog.at_level(logging.WARNING):
+            self._config(**kwargs)
+
+        assert ("media_server_type is not set" in caplog.text) is warns

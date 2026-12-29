@@ -44,6 +44,8 @@ BURST_GAP_SECONDS = 3600
 # readable and leaves room for the long titles a media library is full of.
 PLAY_STATS_TOP_N = 3
 
+_BREADTH = {"show": 2, "season": 1, "episode": 0}
+
 
 class TracearrLibraryItem(BaseModel):
     """A row from /recently-added, validated loosely: unknown fields are ignored."""
@@ -53,8 +55,10 @@ class TracearrLibraryItem(BaseModel):
     media_type: str
     title: str
     added_at: str
+    server_id: str | None = None
     server_type: str | None = None
     year: int | None = None
+    # Canonical id: the same title on two servers shares it, unlike the rating keys.
     media_id: str | None = None
     rating_key: str | None = None
     parent_rating_key: str | None = None
@@ -83,7 +87,10 @@ class TracearrHistoryRow(BaseModel):
     # Total time actually played across the chain's segments, which is what the
     # digest reports; progress_ms would instead be a position in the file.
     duration_ms: int | None = None
+    server_id: str | None = None
     server_type: str | None = None
+    media_id: str | None = None
+    show_media_id: str | None = None
     rating_key: str | None = None
     grandparent_rating_key: str | None = None
     user: TracearrHistoryUser | None = None
@@ -92,7 +99,14 @@ class TracearrHistoryRow(BaseModel):
 class TracearrClient:
     """Reads recently added media from a Tracearr instance's public API."""
 
-    def __init__(self, base_url: str, api_key: str, server_id: str | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        server_id: str | None = None,
+        preferred_server_type: str = "jellyfin",
+        preferred_server_id: str | None = None,
+    ):
         """
         Initialize the Tracearr client.
 
@@ -100,10 +114,16 @@ class TracearrClient:
             base_url: Base URL of the Tracearr instance
             api_key: Public API token (trr_pub_...)
             server_id: Optional media server id, to scope a multi-server instance
+            preferred_server_type: Server type whose copy is kept when a title is on
+                several servers; the one the links point at
+            preferred_server_id: Tracearr id of that server, needed when several share
+                its type. Unlike server_id, it does not filter the others out
         """
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.server_id = server_id
+        self.preferred_server_type = preferred_server_type
+        self.preferred_server_id = preferred_server_id
         # Enrichment caches, keyed by media id. Scoped to the client instance so a
         # scheduled run starts fresh rather than serving a stale library shape.
         self._show_cache: dict[str, dict[str, Any]] = {}
@@ -283,10 +303,10 @@ class TracearrClient:
         covered_shows = {r.grandparent_rating_key for r in episodes if r.grandparent_rating_key}
         covered_seasons = {r.parent_rating_key for r in episodes if r.parent_rating_key}
 
+        self._warn_if_preferred_server_is_ambiguous(rows)
+
         items: list[MediaItem] = []
-        for row in rows:
-            if row.media_type == "episode":
-                continue
+        for row in self._drop_copies_on_other_servers([r for r in rows if r.media_type != "episode"]):
             if row.media_type == "show" and row.rating_key in covered_shows:
                 continue
             if row.media_type == "season" and row.rating_key in covered_seasons:
@@ -309,6 +329,48 @@ class TracearrClient:
 
     # ---------------------------------------------------------------- grouping
 
+    def _server_rank(self, row: TracearrLibraryItem | TracearrHistoryRow) -> tuple[bool, bool, str, str]:
+        """Order servers by how much their copy of a title is wanted, lowest first."""
+        return (
+            self.preferred_server_id is None or row.server_id != self.preferred_server_id,
+            row.server_type != self.preferred_server_type,
+            row.server_type or "",
+            row.server_id or "",
+        )
+
+    def _warn_if_preferred_server_is_ambiguous(self, rows: list[TracearrLibraryItem]) -> None:
+        """Say so when several servers fit media_server_type, since links reach only one."""
+        candidates = {r.server_id for r in rows if r.server_id and r.server_type == self.preferred_server_type}
+        if len(candidates) > 1 and self.preferred_server_id not in candidates:
+            logger.warning(
+                "Tracearr reports several %s servers (%s); set tracearr_server_id to the one "
+                "media_server_url points at, or links to shared titles may not open",
+                self.preferred_server_type,
+                ", ".join(sorted(candidates)),
+            )
+
+    def _drop_copies_on_other_servers(self, rows: list[TracearrLibraryItem]) -> list[TracearrLibraryItem]:
+        """
+        Keep a single server's rows for each title present on several servers.
+
+        Several rows of one title on the *same* server (an HD and a 4K library) are all
+        kept. Episodes are not handled here but burst by burst, in _group_episodes:
+        dropping them one by one would leave fragments of a season behind.
+
+        Args:
+            rows: Movie, show, season and music rows from every server
+
+        Returns:
+            The rows to report, in their original order
+        """
+        kept_server: dict[str, tuple[bool, bool, str, str]] = {}
+        for row in rows:
+            if row.media_id:
+                rank = self._server_rank(row)
+                kept_server[row.media_id] = min(rank, kept_server.get(row.media_id, rank))
+
+        return [r for r in rows if not r.media_id or self._server_rank(r) == kept_server[r.media_id]]
+
     def _group_episodes(self, episodes: list[TracearrLibraryItem]) -> list[MediaItem]:
         """
         Collapse episode rows the way Plex's recently-added hub does.
@@ -323,22 +385,37 @@ class TracearrClient:
         The remainder therefore regroups on what is left, which can differ from what
         Tautulli reports for the same moment. See CONFIGURATION.md#choosing-a-media-source.
 
+        A burst is dropped when another server's burst already announces some of its
+        episodes. The broadest entry wins, so that nothing the dropped one held goes
+        unannounced; the preferred server settles it between equals.
+
         Args:
-            episodes: Episode rows within the window
+            episodes: Episode rows within the window, from every server
 
         Returns:
             Grouped and enriched media items
         """
-        by_show: dict[str, list[TracearrLibraryItem]] = {}
+        by_show: dict[tuple[str | None, str], list[TracearrLibraryItem]] = {}
         for episode in episodes:
             key = episode.grandparent_rating_key or f"__unknown__{episode.rating_key}"
-            by_show.setdefault(key, []).append(episode)
+            by_show.setdefault((episode.server_id, key), []).append(episode)
 
-        grouped: list[MediaItem] = []
+        bursts: list[list[TracearrLibraryItem]] = []
         for show_episodes in by_show.values():
             show_episodes.sort(key=lambda e: _parse_iso(e.added_at))
-            for burst in _split_into_bursts(show_episodes):
-                grouped.append(self._entry_for_burst(burst))
+            bursts.extend(_split_into_bursts(show_episodes))
+        bursts.sort(key=lambda b: (-_BREADTH[_burst_media_type(b)], self._server_rank(b[0])))
+
+        grouped: list[MediaItem] = []
+        announced_by: dict[str, set[str | None]] = {}
+        for burst in bursts:
+            server_id = burst[0].server_id
+            media_ids = {e.media_id for e in burst if e.media_id}
+            if any(announced_by.get(media_id, set()) - {server_id} for media_id in media_ids):
+                continue
+            for media_id in media_ids:
+                announced_by.setdefault(media_id, set()).add(server_id)
+            grouped.append(self._entry_for_burst(burst))
         return grouped
 
     def _entry_for_burst(self, burst: list[TracearrLibraryItem]) -> MediaItem:
@@ -352,11 +429,11 @@ class TracearrClient:
             One media item representing the burst
         """
         newest = max(burst, key=lambda e: _parse_iso(e.added_at))
-        seasons_touched = {e.parent_rating_key for e in burst if e.parent_rating_key}
+        media_type = _burst_media_type(burst)
 
-        if len(seasons_touched) > 1:
+        if media_type == "show":
             return self._as_show_entry(newest)
-        if len(burst) > 1:
+        if media_type == "season":
             return self._as_season_entry(newest)
         return self._as_episode_entry(newest)
 
@@ -672,24 +749,38 @@ class TracearrClient:
 
         titles: dict[str, TitlePlays] = {}
         users: dict[str, UserPlays] = {}
+        link_ranks: dict[str, tuple[bool, bool, tuple[bool, bool, str, str]]] = {}
         total_watch_time_ms = 0
+
+        # Resolved up front so that a play recorded without a canonical id still joins
+        # the other plays of its title. Per server, as two of them can use one rating key
+        # for different titles.
+        canonical_ids: dict[tuple[str | None, str], str] = {}
+        for row in rows:
+            media_id = _canonical_id(row)
+            if media_id:
+                canonical_ids[(row.server_id, _title_bucket(row)[0])] = media_id
 
         for row in rows:
             watched_ms = max(0, row.duration_ms or 0)
             total_watch_time_ms += watched_ms
 
-            key, label, rating_key = _title_bucket(row)
+            bucket, label, rating_key = _title_bucket(row)
+            key = _canonical_id(row) or canonical_ids.get((row.server_id, bucket)) or f"{row.server_id or ''}|{bucket}"
             title_entry = titles.get(key)
             if title_entry is None:
                 title_entry = TitlePlays(title=label, plays=0, watch_time_ms=0)
                 titles[key] = title_entry
-            # Taken from whichever row first carries them rather than from the first
-            # row alone: a bucket whose earliest play reports no server type would
-            # otherwise be linked as Plex, which is the default the notifier assumes.
-            if rating_key and "rating_key" not in title_entry:
-                title_entry["rating_key"] = rating_key
-            if row.server_type and "server_type" not in title_entry:
-                title_entry["server_type"] = row.server_type
+            # Both come from the same row, since a rating key only means something on its
+            # own server. A row without a server type ranks low: the notifier would link
+            # it as Plex, the default it assumes.
+            link_rank = (not rating_key, not row.server_type, self._server_rank(row))
+            if key not in link_ranks or link_rank < link_ranks[key]:
+                link_ranks[key] = link_rank
+                if rating_key:
+                    title_entry["rating_key"] = rating_key
+                if row.server_type:
+                    title_entry["server_type"] = row.server_type
             title_entry["plays"] += 1
             title_entry["watch_time_ms"] += watched_ms
 
@@ -765,9 +856,21 @@ def _split_into_bursts(episodes: list[TracearrLibraryItem]) -> list[list[Tracear
     return bursts
 
 
+def _burst_media_type(burst: list[TracearrLibraryItem]) -> str:
+    """Tell whether a burst reads as a show, a season or a lone episode."""
+    if len({e.parent_rating_key for e in burst if e.parent_rating_key}) > 1:
+        return "show"
+    return "season" if len(burst) > 1 else "episode"
+
+
 def _to_iso(value: datetime) -> str:
     """Render a datetime the way Tracearr's ``since`` filter parses it."""
     return value.isoformat().replace("+00:00", "Z")
+
+
+def _canonical_id(row: TracearrHistoryRow) -> str | None:
+    """Return the id a play's ranking line shares across servers, when Tracearr has one."""
+    return row.show_media_id if row.media_type == "episode" and row.show_title else row.media_id
 
 
 def _title_bucket(row: TracearrHistoryRow) -> tuple[str, str, str | None]:

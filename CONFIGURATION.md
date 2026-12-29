@@ -71,6 +71,8 @@ All fields are defined in `src/config.py`.
 | `discord_webhook_url`  | string  | No               | `None`                  | -                                     | Discord webhook URL                                                |
 | `media_server_url`     | string  | No               | `"https://app.plex.tv"` | -                                     | Media server URL used for generated links (Plex, Jellyfin, Emby)   |
 | `media_server_id`      | string  | No               | Auto-detected\*\*\*\*        | -                                     | Server identifier; required for Plex links, optional otherwise     |
+| `media_server_type`    | string  | No               | `"jellyfin"`            | plex, jellyfin, emby                  | Server the links point at; its copy of a shared title is kept      |
+| `tracearr_server_id`   | string  | No               | `None`                  | -                                     | Tracearr id of that server, when several share its type            |
 | `run_once`             | boolean | No               | `false`                 | -                                     | `true` runs once, `false` runs scheduled                           |
 | `log_level`            | string  | No               | `"INFO"`                | DEBUG, INFO, WARNING, ERROR, CRITICAL | Logging verbosity                                                  |
 | `initial_batch_size`   | integer | No               | Adaptive\*\*            | 1-10000                               | Tautulli API batch size override                                   |
@@ -169,6 +171,30 @@ Two differences are worth knowing before switching:
   Neither is wrong, and the difference disappears at the next run once the whole
   import has aged out. It only affects items within minutes of the `days_back`
   boundary, so a schedule that runs less often than `days_back` rarely meets it.
+
+#### Several servers behind one Tracearr
+
+When Tracearr covers several servers (Plex and Jellyfin over the same library, say), a
+title they share is reported once, and its plays on each are added up. The copy kept is
+the one on `media_server_type`, so set it to match `media_server_url`. The defaults do
+not match each other: `media_server_url` is Plex's, `media_server_type` is `jellyfin`.
+
+```yaml
+media_server_url: https://app.plex.tv
+media_server_type: plex   # default: jellyfin
+```
+
+With several servers of that type, also set `tracearr_server_id` to the one the links
+point at. `GET /api/v2/public/servers` on your Tracearr lists the ids, with the same
+token.
+
+- **The fuller entry wins for episodes.** If one server received a whole season while the
+  preferred one only received an episode of it, the season is what is reported, and it
+  links to the server that has it.
+- **Titles are matched by Tracearr**, through the canonical id it gives each one. A title
+  it could not identify on one of the servers still shows up twice.
+- **Each server reports its own added date.** A title one server has held for months can
+  still appear as new when another server has only just scanned it.
 
 ### Play stats
 
@@ -337,6 +363,8 @@ Default `configs/config.yml` already uses `${VAR}` placeholders for all fields.
 | `DISCORD_WEBHOOK_URL` | `discord_webhook_url` | Enable Discord notifications |
 | `MEDIA_SERVER_URL`    | `media_server_url`    | Media server URL override    |
 | `MEDIA_SERVER_ID`     | `media_server_id`     | Media server id override     |
+| `MEDIA_SERVER_TYPE`   | `media_server_type`   | Server the links point at    |
+| `TRACEARR_SERVER_ID`  | `tracearr_server_id`  | That server's id in Tracearr |
 | `RUN_ONCE`            | `run_once`            | One-shot mode override       |
 | `LOG_LEVEL`           | `log_level`           | Logging level override       |
 | `INITIAL_BATCH_SIZE`  | `initial_batch_size`  | Batch size override          |

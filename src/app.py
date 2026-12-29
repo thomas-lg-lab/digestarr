@@ -56,7 +56,12 @@ def _build_media_source(config: Config) -> MediaSourceClient:
                 "media_source is 'tracearr', which cannot auto-detect the media server id; "
                 "set media_server_id to get clickable media links"
             )
-        return TracearrClient(base_url=config.tracearr_url, api_key=config.tracearr_api_key)
+        return TracearrClient(
+            base_url=config.tracearr_url,
+            api_key=config.tracearr_api_key,
+            preferred_server_type=config.media_server_type,
+            preferred_server_id=config.tracearr_server_id,
+        )
 
     return TautulliClient(
         base_url=config.tautulli_url,
