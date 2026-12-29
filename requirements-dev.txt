@@ -90,7 +90,7 @@ ruff==0.17.8
     # via digestarr (pyproject.toml)
 setuptools-scm==10.3.4
     # via digestarr (pyproject.toml)
-types-pyyaml==6.0.12.20261220
+types-pyyaml==6.0.12.20261226
     # via digestarr (pyproject.toml)
 types-requests==2.33.0.20261030
     # via digestarr (pyproject.toml)
