@@ -1205,13 +1205,14 @@ class TestMediaServerType:
         ("kwargs", "warns"),
         [
             ({}, True),
-            ({"media_server_url": "http://plex:32400"}, True),
+            ({"media_server_url": "http://10.0.0.2:32400"}, True),
+            ({"media_server_url": "http://emby:8096"}, True),
             ({"media_server_type": "plex"}, False),
             ({"media_server_url": "http://jellyfin:8096"}, False),
         ],
     )
-    def test_warns_when_a_plex_url_leaves_the_type_to_its_default(self, caplog, kwargs, warns):
-        """An install predating the setting would otherwise lose its Plex links silently."""
+    def test_warns_when_the_url_may_not_be_the_default_type(self, caplog, kwargs, warns):
+        """An install predating the setting would otherwise lose its Plex or Emby links silently."""
         with caplog.at_level(logging.WARNING):
             self._config(**kwargs)
 
