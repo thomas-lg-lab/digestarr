@@ -104,7 +104,7 @@ class TracearrClient:
         base_url: str,
         api_key: str,
         server_id: str | None = None,
-        preferred_server_type: str = "plex",
+        preferred_server_type: str = "jellyfin",
         preferred_server_id: str | None = None,
     ):
         """

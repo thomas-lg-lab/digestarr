@@ -71,7 +71,7 @@ All fields are defined in `src/config.py`.
 | `discord_webhook_url`  | string  | No               | `None`                  | -                                     | Discord webhook URL                                                |
 | `media_server_url`     | string  | No               | `"https://app.plex.tv"` | -                                     | Media server URL used for generated links (Plex, Jellyfin, Emby)   |
 | `media_server_id`      | string  | No               | Auto-detected\*\*\*\*        | -                                     | Server identifier; required for Plex links, optional otherwise     |
-| `media_server_type`    | string  | No               | `"plex"`                | plex, jellyfin, emby                  | Server the links point at; its copy of a shared title is kept      |
+| `media_server_type`    | string  | No               | `"jellyfin"`            | plex, jellyfin, emby                  | Server the links point at; its copy of a shared title is kept      |
 | `tracearr_server_id`   | string  | No               | `None`                  | -                                     | Tracearr id of that server, when several share its type            |
 | `run_once`             | boolean | No               | `false`                 | -                                     | `true` runs once, `false` runs scheduled                           |
 | `log_level`            | string  | No               | `"INFO"`                | DEBUG, INFO, WARNING, ERROR, CRITICAL | Logging verbosity                                                  |
@@ -176,11 +176,12 @@ Two differences are worth knowing before switching:
 
 When Tracearr covers several servers (Plex and Jellyfin over the same library, say), a
 title they share is reported once, and its plays on each are added up. The copy kept is
-the one on `media_server_type`, so set it to match `media_server_url`:
+the one on `media_server_type`, so set it to match `media_server_url`. The defaults do
+not match each other: `media_server_url` is Plex's, `media_server_type` is `jellyfin`.
 
 ```yaml
-media_server_url: http://jellyfin:8096
-media_server_type: jellyfin   # default: plex
+media_server_url: https://app.plex.tv
+media_server_type: plex   # default: jellyfin
 ```
 
 With several servers of that type, also set `tracearr_server_id` to the one the links

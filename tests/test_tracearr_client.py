@@ -1418,11 +1418,12 @@ class TestSeveralServers:
     """A title present on several servers is reported once."""
 
     @staticmethod
-    def _items(monkeypatch, rows, **kwargs):
+    def _items(monkeypatch, rows, preferred_server_type="plex", **kwargs):
         transport = FakeTransport(
             [{"data": rows, "meta": {}}], media={SHOW_ID: {"id": SHOW_ID, "title": "Severance", "year": 2022}}
         )
-        return _client(transport, monkeypatch, **kwargs).get_items_added_since(_cutoff())
+        client = _client(transport, monkeypatch, preferred_server_type=preferred_server_type, **kwargs)
+        return client.get_items_added_since(_cutoff())
 
     @pytest.mark.unit
     @pytest.mark.parametrize(("preferred", "rating_key"), [("plex", "10"), ("jellyfin", "jf-10")])

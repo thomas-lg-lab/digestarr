@@ -1185,14 +1185,14 @@ class TestMediaServerType:
         return Config(media_source="tracearr", tracearr_url="http://tracearr:3000", tracearr_api_key="k", **kwargs)
 
     @pytest.mark.unit
-    def test_defaults_to_plex(self):
-        """Matches the default media_server_url, which is Plex's."""
-        assert self._config().media_server_type == "plex"
+    def test_defaults_to_jellyfin(self):
+        """Unlike media_server_url, whose default is Plex's."""
+        assert self._config().media_server_type == "jellyfin"
 
     @pytest.mark.unit
     def test_is_normalised(self):
         """Case and stray spaces are forgiven, as for media_source."""
-        assert self._config(media_server_type=" Jellyfin ").media_server_type == "jellyfin"
+        assert self._config(media_server_type=" Plex ").media_server_type == "plex"
 
     @pytest.mark.unit
     def test_unknown_type_is_rejected(self):
@@ -1204,15 +1204,15 @@ class TestMediaServerType:
     @pytest.mark.parametrize(
         ("kwargs", "warns"),
         [
-            ({"media_server_url": "http://jellyfin:8096"}, True),
-            ({"media_server_url": "http://jellyfin:8096", "media_server_type": "jellyfin"}, False),
-            ({"media_server_url": "http://plex:32400"}, False),
-            ({}, False),
+            ({}, True),
+            ({"media_server_url": "http://plex:32400"}, True),
+            ({"media_server_type": "plex"}, False),
+            ({"media_server_url": "http://jellyfin:8096"}, False),
         ],
     )
-    def test_warns_when_a_custom_url_leaves_the_type_to_its_default(self, caplog, kwargs, warns):
-        """An install predating the setting would otherwise lose its Jellyfin links silently."""
+    def test_warns_when_a_plex_url_leaves_the_type_to_its_default(self, caplog, kwargs, warns):
+        """An install predating the setting would otherwise lose its Plex links silently."""
         with caplog.at_level(logging.WARNING):
             self._config(**kwargs)
 
-        assert ("media_server_type is not" in caplog.text) is warns
+        assert ("media_server_type is not set" in caplog.text) is warns

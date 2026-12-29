@@ -303,7 +303,7 @@ class Config(BaseModel):
         description="Media server identifier; required for Plex links, optional for Jellyfin and Emby",
     )
     media_server_type: str = Field(
-        "plex",
+        "jellyfin",
         description=(
             "Server media_server_url points at, whose copy is kept when a title is on several "
             f"servers ({', '.join(_VALID_MEDIA_SERVER_TYPES)})"
@@ -447,20 +447,21 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def warn_media_server_type_left_to_default(self) -> Config:
         """
-        Warn when the links point at a custom server whose type was never stated.
+        Warn when the links point at Plex but the server type was never stated.
 
-        The plex default would then keep the Plex copy of every shared title, whose
-        links cannot open on a Jellyfin or Emby server.
+        media_server_url defaults to Plex and media_server_type to Jellyfin, so leaving
+        both alone keeps the Jellyfin copy of every shared title, whose links cannot
+        open on Plex.
         """
         if (
             self.media_source == MEDIA_SOURCE_TRACEARR
             and "media_server_type" not in self.model_fields_set
-            and "plex" not in self.media_server_url.lower()
+            and "plex" in self.media_server_url.lower()
         ):
             logger.warning(
-                "media_server_url is set but media_server_type is not, so 'plex' is assumed; if the "
-                "URL is a Jellyfin or Emby server, set media_server_type or links to titles shared "
-                "between servers will not open"
+                "media_server_url points at Plex but media_server_type is not set, so 'jellyfin' is "
+                "assumed; set media_server_type to plex or links to titles shared between servers "
+                "will not open"
             )
         return self
 
