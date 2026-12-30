@@ -71,7 +71,7 @@ All fields are defined in `src/config.py`.
 | `discord_webhook_url`  | string  | No               | `None`                  | -                                     | Discord webhook URL                                                |
 | `media_server_url`     | string  | No               | `"https://app.plex.tv"` | -                                     | Media server URL used for generated links (Plex, Jellyfin, Emby)   |
 | `media_server_id`      | string  | No               | Auto-detected\*\*\*\*        | -                                     | Server identifier; required for Plex links, optional otherwise     |
-| `media_server_type`    | string  | No               | `"jellyfin"`            | plex, jellyfin, emby                  | Server the links point at; its copy of a shared title is kept      |
+| `media_server_type`    | string  | No               | From the URL\*\*\*\*\*\*   | plex, jellyfin, emby                  | Server the links point at; its copy of a shared title is kept      |
 | `tracearr_server_id`   | string  | No               | `None`                  | -                                     | Tracearr id of that server, when several share its type            |
 | `run_once`             | boolean | No               | `false`                 | -                                     | `true` runs once, `false` runs scheduled                           |
 | `log_level`            | string  | No               | `"INFO"`                | DEBUG, INFO, WARNING, ERROR, CRITICAL | Logging verbosity                                                  |
@@ -91,6 +91,8 @@ All fields are defined in `src/config.py`.
 \*\*\*\* Auto-detected via Tautulli only. Tracearr cannot report it, so set it explicitly there. A Tautulli install needs `tautulli_url` and `tautulli_api_key`; a Tracearr one needs `tracearr_url` and `tracearr_api_key`.
 
 \*\*\*\*\* Tracearr is the only source that reports watch history. With any other source the section is skipped and a warning is logged at startup; the rest of the digest is unaffected.
+
+\*\*\*\*\*\* Read from `media_server_url` when not set: a server named in its host or path (`app.plex.tv`, `http://jellyfin:8096`, `https://example.com/emby`), or Plex's port `32400`. A URL that tells neither, such as `http://192.0.2.10:8096`, counts as `jellyfin`, and a Tracearr install is warned at startup to set the field.
 
 ### Excluding media types
 
@@ -176,12 +178,13 @@ Two differences are worth knowing before switching:
 
 When Tracearr covers several servers (Plex and Jellyfin over the same library, say), a
 title they share is reported once, and its plays on each are added up. The copy kept is
-the one on `media_server_type`, so set it to match `media_server_url`. The defaults do
-not match each other: `media_server_url` is Plex's, `media_server_type` is `jellyfin`.
+the one on `media_server_type`. Left unset, it is read from `media_server_url`, whose
+default is Plex's; set it when the URL does not tell which server it is, which a warning
+at startup points out:
 
 ```yaml
-media_server_url: https://app.plex.tv
-media_server_type: plex   # default: jellyfin
+media_server_url: http://192.0.2.10:8096
+media_server_type: emby   # an address like this one would count as jellyfin
 ```
 
 With several servers of that type, also set `tracearr_server_id` to the one the links
@@ -344,12 +347,12 @@ Default `configs/config.yml` already uses `${VAR}` placeholders for all fields.
 
 - Set env vars for required fields (`MEDIA_SOURCE`, plus that source's URL and API key) always.
 - Set env vars for optional fields only when overriding defaults.
-- Leave optional env vars unset to use defaults.
+- Leave optional env vars unset, or empty, to use defaults.
 
 | Env var state       | Required field (`TRACEARR_URL`) | Optional field (`DAYS_BACK`) |
 | ------------------- | ------------------------------- | ---------------------------- |
 | Not set             | ❌ Startup error                | ✅ Uses default silently     |
-| Empty string (`""`) | ❌ Startup error                | ⚠️ Warning, uses default     |
+| Empty string (`""`) | ❌ Startup error                | ✅ Uses default silently     |
 | Valid value         | ✅ Uses provided value          | ✅ Uses provided value       |
 
 ### Environment Variable Mapping
@@ -589,6 +592,10 @@ docker compose pull && docker compose down && docker compose up -d
 docker logs -f digestarr
 ```
 
+- On start, settings a newer version introduced are appended to your `config.yml`. Comments an earlier version
+  wrote there are brought up to the new version's wording, and a setting it no longer reads is removed when it
+  is still the `${VAR}` reference it shipped as. Comments you wrote or edited, and keys you gave a value, are
+  left as they are.
 - Use `:latest` for automatic updates.
 - Use pinned tags (for example `:v1.0.0`) for stricter production control.
 

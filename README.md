@@ -288,7 +288,7 @@ To run the app locally (devcontainer or optional host-native workflow):
 
 ```bash
 cp .env.example .env
-# Edit .env with your Tautulli values
+# Edit .env with your media source's URL and API key
 ./scripts/start.sh
 ```
 
