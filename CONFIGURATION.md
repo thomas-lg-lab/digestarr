@@ -196,8 +196,16 @@ token.
   links to the server that has it.
 - **Titles are matched by Tracearr**, through the canonical id it gives each one. A title
   it could not identify on one of the servers still shows up twice.
-- **Each server reports its own added date.** A title one server has held for months can
-  still appear as new when another server has only just scanned it.
+- **A title is news once.** A copy that reaches another server after a digest reported
+  the first one is left out. Each title the window does not hold on every server costs
+  one more Tracearr request to find out; past 1000 of them the check is skipped, and
+  the run says so.
+- **A copy older than the window counts as reported.** That holds when the schedule
+  runs at least as often as `days_back`. With a longer gap, or after a digest that
+  failed to send, a title added in between is never announced once another server
+  gets it.
+- **A replaced file can still come back.** Jellyfin gives a title a new added date when
+  its file is replaced, so a title no other server holds is then reported again.
 
 ### Play stats
 
