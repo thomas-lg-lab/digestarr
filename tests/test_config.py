@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import cast
@@ -15,12 +16,18 @@ from src.config import (
     Config,
     ConfigValue,
     _expand_env_vars,
+    _extract_key_blocks,
     _is_env_var_reference,
     _resolve_value,
+    comment_fingerprint,
+    comment_regions,
     get_bootstrap_log_level,
     load_config,
     sync_missing_config_keys,
 )
+from src.config_template_history import SHIPPED_COMMENT_FINGERPRINTS
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestEnvVarReference:
@@ -162,12 +169,16 @@ class TestExpandEnvVars:
 
     @pytest.mark.unit
     def test_expand_empty_env_var_optional_field(self, caplog):
-        """Test that empty env vars in optional fields are omitted with warning."""
-        with patch.dict(os.environ, {"TEST_VAR": ""}):
+        """
+        A blank optional variable is omitted without a warning: the Unraid template
+        defines every variable and tells users to leave the unused ones empty.
+        """
+        with patch.dict(os.environ, {"TEST_VAR": ""}), caplog.at_level(logging.DEBUG):
             data = {"discord_webhook_url": "${TEST_VAR}"}
             result = _expand_env_vars(data)
-            assert "discord_webhook_url" not in result
-            assert "defined but empty" in caplog.text
+
+        assert "discord_webhook_url" not in result
+        assert [(r.levelno, "defined but empty" in r.getMessage()) for r in caplog.records] == [(logging.DEBUG, True)]
 
     @pytest.mark.unit
     def test_expand_nested_dict(self):
@@ -948,6 +959,226 @@ retry:
         assert sync_missing_config_keys(str(config_file), str(template_file)) == []
         assert config_file.read_text(encoding="utf-8") == before
 
+    STALE_HEALTH_COMMENTS = ["# Health endpoint (experimental)", "# Default: off"]
+    UNTOUCHED_HEALTH_KEY = "enable_healthcheck: ${ENABLE_HEALTHCHECK}"
+
+    @pytest.fixture
+    def stale_health_comments_shipped(self, monkeypatch):
+        fingerprint = comment_fingerprint("enable_healthcheck", self.STALE_HEALTH_COMMENTS)
+        monkeypatch.setattr("src.config.SHIPPED_COMMENT_FINGERPRINTS", frozenset({fingerprint}))
+
+    def _config_with_health_comments(self, comments, key_line=UNTOUCHED_HEALTH_KEY):
+        block = "\n".join([*comments, key_line])
+        return self.TEMPLATE.replace(
+            "# HTTP health endpoint for container liveness probes\n# Default: false\n"
+            "enable_healthcheck: ${ENABLE_HEALTHCHECK}",
+            block,
+        )
+
+    @pytest.mark.unit
+    def test_refreshes_comments_an_earlier_version_shipped(self, tmp_path, stale_health_comments_shipped, caplog):
+        """An upgraded install must not keep describing a setting the way an old release did."""
+        config_file, template_file = self._write(
+            tmp_path, self._config_with_health_comments(self.STALE_HEALTH_COMMENTS)
+        )
+
+        with caplog.at_level(logging.INFO):
+            assert sync_missing_config_keys(str(config_file), str(template_file)) == []
+
+        assert config_file.read_text(encoding="utf-8") == self.TEMPLATE
+        assert "Refreshed outdated comments" in caplog.text
+        assert "enable_healthcheck" in caplog.text
+        assert not list(tmp_path.glob("*.tmp"))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("comments", "key_line"),
+        [
+            ([*STALE_HEALTH_COMMENTS, "# mine: asked by ops"], UNTOUCHED_HEALTH_KEY),
+            (["# my own note"], UNTOUCHED_HEALTH_KEY),
+            (STALE_HEALTH_COMMENTS, "enable_healthcheck: true"),
+        ],
+        ids=["shipped block the user added to", "user comment", "value the user changed"],
+    )
+    def test_leaves_alone_what_the_user_may_have_written(
+        self, tmp_path, stale_health_comments_shipped, comments, key_line
+    ):
+        """Only a block that is byte for byte a shipped one, above an untouched key, is ours to rewrite."""
+        text = self._config_with_health_comments(comments, key_line)
+        config_file, template_file = self._write(tmp_path, text)
+
+        sync_missing_config_keys(str(config_file), str(template_file))
+
+        assert config_file.read_text(encoding="utf-8") == text
+
+    @pytest.mark.unit
+    def test_refreshes_the_first_key_under_the_upgrade_header(self, tmp_path, stale_health_comments_shipped):
+        """The header is written flush against the first appended key and must survive its refresh."""
+        old_template = self._config_with_health_comments(self.STALE_HEALTH_COMMENTS)
+        config_file, old_template_file = self._write(tmp_path, "tautulli_url: ${TAUTULLI_URL}\n", old_template)
+        sync_missing_config_keys(str(config_file), str(old_template_file))
+        upgraded_by_old_version = config_file.read_text(encoding="utf-8")
+        assert "# Default: off" in upgraded_by_old_version
+
+        old_template_file.write_text(self.TEMPLATE, encoding="utf-8")
+        sync_missing_config_keys(str(config_file), str(old_template_file))
+
+        expected = upgraded_by_old_version.replace(
+            "\n".join(self.STALE_HEALTH_COMMENTS),
+            "# HTTP health endpoint for container liveness probes\n# Default: false",
+        )
+        assert config_file.read_text(encoding="utf-8") == expected
+        assert "# Added automatically on upgrade" in expected
+
+    @pytest.mark.unit
+    def test_refresh_failure_keeps_the_file_and_still_appends(self, tmp_path, stale_health_comments_shipped):
+        """The refresh is cosmetic; the append that follows is what makes settings reachable."""
+        text = "tautulli_url: ${TAUTULLI_URL}\n\n" + "\n".join(
+            [*self.STALE_HEALTH_COMMENTS, "enable_healthcheck: ${ENABLE_HEALTHCHECK}\n"]
+        )
+        config_file, template_file = self._write(tmp_path, text)
+
+        with patch("src.config.Path.replace", side_effect=OSError("busy")):
+            added = sync_missing_config_keys(str(config_file), str(template_file))
+
+        assert "excluded_media_types" in added
+        assert config_file.read_text(encoding="utf-8").startswith(text)
+        assert not list(tmp_path.glob("*.tmp"))
+
+    OLD_BANNERS = "# Old file banner\n" "# two fields are required\n" "\n" "# --- REQUIRED ---\n" "\n"
+    NEW_BANNERS = "# New file banner\n" "\n" "# --- Tautulli (Plex only) ---\n" "# in maintenance\n" "\n"
+
+    def _ship_old_banners(self, monkeypatch):
+        monkeypatch.setattr(
+            "src.config.SHIPPED_COMMENT_FINGERPRINTS",
+            frozenset(
+                {
+                    comment_fingerprint("file-header", ["# Old file banner", "# two fields are required"]),
+                    comment_fingerprint("preamble:tautulli_url", ["", "# --- REQUIRED ---", ""]),
+                }
+            ),
+        )
+
+    @pytest.mark.unit
+    def test_refreshes_the_file_banner_and_section_banners(self, tmp_path, monkeypatch):
+        """They are not attached to a key, yet an upgraded install must not keep the old ones either."""
+        self._ship_old_banners(monkeypatch)
+        config_file, template_file = self._write(
+            tmp_path, self.OLD_BANNERS + self.TEMPLATE, self.NEW_BANNERS + self.TEMPLATE
+        )
+
+        sync_missing_config_keys(str(config_file), str(template_file))
+
+        assert config_file.read_text(encoding="utf-8") == self.NEW_BANNERS + self.TEMPLATE
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "banners",
+        [
+            "# Old file banner\n# two fields are required\n# and my own line\n\n# --- REQUIRED ---\n# mine too\n\n",
+            "# My notes on this server\n\n# my section\n\n",
+            "\n",
+        ],
+        ids=["shipped banners the user added to", "user banners", "blank gap"],
+    )
+    def test_leaves_alone_banners_the_user_may_have_written(self, tmp_path, monkeypatch, banners):
+        """A blank gap counts: filling it would plant banners among keys appended in another order."""
+        self._ship_old_banners(monkeypatch)
+        config_file, template_file = self._write(tmp_path, banners + self.TEMPLATE, self.NEW_BANNERS + self.TEMPLATE)
+
+        sync_missing_config_keys(str(config_file), str(template_file))
+
+        assert config_file.read_text(encoding="utf-8") == banners + self.TEMPLATE
+
+    RETIRED_COMMENTS = ["# Plex URL", "# Default: https://app.plex.tv"]
+
+    def _config_with_retired_key(self, comments, key_line):
+        return self.TEMPLATE + "\n" + "\n".join([*comments, key_line]) + "\n\n# kept\nother: 1\n"
+
+    @pytest.mark.unit
+    def test_removes_a_key_this_version_no_longer_reads(self, tmp_path, monkeypatch, caplog):
+        """Left in place, it reads as a setting that still does something."""
+        monkeypatch.setattr(
+            "src.config.SHIPPED_COMMENT_FINGERPRINTS",
+            frozenset({comment_fingerprint("plex_url", self.RETIRED_COMMENTS)}),
+        )
+        config_file, template_file = self._write(
+            tmp_path, self._config_with_retired_key(self.RETIRED_COMMENTS, "plex_url: ${PLEX_URL}")
+        )
+
+        with caplog.at_level(logging.INFO):
+            sync_missing_config_keys(str(config_file), str(template_file))
+
+        assert config_file.read_text(encoding="utf-8") == self.TEMPLATE + "\n# kept\nother: 1\n"
+        assert "no longer reads" in caplog.text
+        assert "plex_url" in caplog.text
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("comments", "key_line"),
+        [
+            (RETIRED_COMMENTS, "plex_url: http://plex:32400"),
+            ([*RETIRED_COMMENTS, "# mine"], "plex_url: ${PLEX_URL}"),
+            (RETIRED_COMMENTS, "unknown_to_any_version: ${UNKNOWN_TO_ANY_VERSION}"),
+        ],
+        ids=["value the user set", "comment the user added", "key no version shipped"],
+    )
+    def test_keeps_an_unread_key_the_user_touched(self, tmp_path, monkeypatch, comments, key_line):
+        monkeypatch.setattr(
+            "src.config.SHIPPED_COMMENT_FINGERPRINTS",
+            frozenset({comment_fingerprint("plex_url", self.RETIRED_COMMENTS)}),
+        )
+        text = self._config_with_retired_key(comments, key_line)
+        config_file, template_file = self._write(tmp_path, text)
+
+        sync_missing_config_keys(str(config_file), str(template_file))
+
+        assert config_file.read_text(encoding="utf-8") == text
+
+    @pytest.mark.unit
+    def test_second_run_changes_nothing(self, tmp_path):
+        """What one start appends or rewrites must not be rewritten again by the next."""
+        config_file = tmp_path / "config.yml"
+        config_file.write_text("tautulli_url: ${TAUTULLI_URL}\n", encoding="utf-8")
+        template = str(REPO_ROOT / "configs" / "config.yml")
+
+        sync_missing_config_keys(str(config_file), template)
+        after_first_run = config_file.read_text(encoding="utf-8")
+
+        assert sync_missing_config_keys(str(config_file), template) == []
+        assert config_file.read_text(encoding="utf-8") == after_first_run
+
+    @pytest.mark.unit
+    def test_refreshes_the_stale_comments_of_a_real_upgraded_install(self, tmp_path):
+        """The wording reported on an install upgraded since before Tracearr support."""
+        stale = (
+            "# Where recently added media is read from: tautulli (default) or tracearr\n"
+            "media_source: ${MEDIA_SOURCE}\n"
+            "\n"
+            "# Plex server URL for generating clickable media links\n"
+            "# Default: https://app.plex.tv\n"
+            "media_server_url: ${MEDIA_SERVER_URL}\n"
+            "\n"
+            "# Plex server machine identifier\n"
+            "# Default: Auto-detected via Tautulli\n"
+            "media_server_id: ${MEDIA_SERVER_ID}\n"
+            "\n"
+            "# Plex server URL for generating clickable media links\n"
+            "# Default: https://app.plex.tv\n"
+            "plex_url: ${PLEX_URL}\n"
+        )
+        config_file = tmp_path / "config.yml"
+        config_file.write_text(stale, encoding="utf-8")
+
+        sync_missing_config_keys(str(config_file), str(REPO_ROOT / "configs" / "config.yml"))
+
+        text = config_file.read_text(encoding="utf-8")
+        for outdated in ("tautulli (default)", "Plex server URL", "Auto-detected via Tautulli", "plex_url"):
+            assert outdated not in text
+        blocks = _extract_key_blocks((REPO_ROOT / "configs" / "config.yml").read_text(encoding="utf-8"))
+        for key in ("media_source", "media_server_url", "media_server_id"):
+            assert blocks[key] in text
+
     @pytest.mark.unit
     def test_noop_when_template_absent(self, tmp_path):
         """Outside the image there is no template; this must not be an error."""
@@ -1185,9 +1416,38 @@ class TestMediaServerType:
         return Config(media_source="tracearr", tracearr_url="http://tracearr:3000", tracearr_api_key="k", **kwargs)
 
     @pytest.mark.unit
-    def test_defaults_to_jellyfin(self):
-        """Unlike media_server_url, whose default is Plex's."""
-        assert self._config().media_server_type == "jellyfin"
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (None, "plex"),
+            ("https://app.plex.tv", "plex"),
+            ("http://10.0.0.2:32400", "plex"),
+            ("plex.example.com", "plex"),
+            ("http://jellyfin:8096", "jellyfin"),
+            ("https://media.example.com/jellyfin", "jellyfin"),
+            ("http://emby:8096", "emby"),
+            ("http://jellyfin:32400", "jellyfin"),
+            ("http://10.0.0.2:8096", "jellyfin"),
+            ("http://plex-and-emby.example.com", "jellyfin"),
+            ("http://plex2.example.com", "plex"),
+            ("http://complex.lan:8096", "jellyfin"),
+            ("https://media.simplex.net", "jellyfin"),
+            ("http://10.0.0.2:not-a-port", "jellyfin"),
+        ],
+    )
+    def test_is_read_from_the_url_when_not_set(self, url, expected):
+        """So that the defaults agree: the untouched URL is Plex's, and so is the type."""
+        kwargs = {} if url is None else {"media_server_url": url}
+        assert self._config(**kwargs).media_server_type == expected
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("url", ["https://app.plex.tv", "http://emby:8096", "http://10.0.0.2:8096"])
+    def test_explicit_type_is_kept_whatever_the_url(self, url, caplog):
+        with caplog.at_level(logging.WARNING):
+            config = self._config(media_server_url=url, media_server_type="jellyfin")
+
+        assert config.media_server_type == "jellyfin"
+        assert "media_server_type is not set" not in caplog.text
 
     @pytest.mark.unit
     def test_is_normalised(self):
@@ -1204,16 +1464,85 @@ class TestMediaServerType:
     @pytest.mark.parametrize(
         ("kwargs", "warns"),
         [
-            ({}, True),
-            ({"media_server_url": "http://10.0.0.2:32400"}, True),
-            ({"media_server_url": "http://emby:8096"}, True),
-            ({"media_server_type": "plex"}, False),
+            ({}, False),
+            ({"media_server_url": "http://10.0.0.2:32400"}, False),
+            ({"media_server_url": "http://emby:8096"}, False),
             ({"media_server_url": "http://jellyfin:8096"}, False),
+            ({"media_server_url": "http://10.0.0.2:8096"}, True),
+            ({"media_server_url": "http://10.0.0.2:8096", "media_server_type": "emby"}, False),
         ],
     )
-    def test_warns_when_the_url_may_not_be_the_default_type(self, caplog, kwargs, warns):
-        """An install predating the setting would otherwise lose its Plex or Emby links silently."""
+    def test_warns_only_when_the_url_does_not_tell_the_type(self, caplog, kwargs, warns):
+        """An Emby server reached by IP would otherwise lose its shared-title links silently."""
         with caplog.at_level(logging.WARNING):
             self._config(**kwargs)
 
         assert ("media_server_type is not set" in caplog.text) is warns
+
+    @pytest.mark.unit
+    def test_tautulli_install_is_not_warned(self, caplog):
+        """The type only picks between Tracearr servers; Tautulli is Plex only."""
+        with caplog.at_level(logging.WARNING):
+            Config(
+                media_source="tautulli",
+                tautulli_url="http://tautulli:8181",
+                tautulli_api_key="k",
+                media_server_url="http://10.0.0.2:8096",
+            )
+
+        assert "media_server_type is not set" not in caplog.text
+
+
+class TestSettingsStayInStep:
+    """Every setting is wired and documented in each file a user configures it from."""
+
+    FIELDS = sorted(Config.model_fields)
+
+    @staticmethod
+    def _read(name):
+        return (REPO_ROOT / name).read_text(encoding="utf-8")
+
+    @pytest.mark.unit
+    def test_template_wires_every_field_to_its_environment_variable(self):
+        blocks = _extract_key_blocks(self._read("configs/config.yml"))
+
+        assert {key: block.split("\n")[-1] for key, block in blocks.items()} == {
+            field: f"{field}: ${{{field.upper()}}}" for field in self.FIELDS
+        }
+
+    @pytest.mark.unit
+    def test_env_example_lists_every_variable(self):
+        listed = re.findall(r"^(?:# )?([A-Z_]+)=", self._read(".env.example"), re.MULTILINE)
+
+        assert sorted(set(listed) - {"TZ"}) == sorted(field.upper() for field in self.FIELDS)
+
+    @pytest.mark.unit
+    def test_unraid_template_defines_every_variable(self):
+        targets = re.findall(r'Target="([A-Z_]+)"', self._read("my-digestarr.xml"))
+
+        assert sorted(set(targets) - {"TZ", "PUID", "PGID"}) == sorted(field.upper() for field in self.FIELDS)
+
+    @pytest.mark.unit
+    def test_reference_tables_cover_every_field(self):
+        reference = self._read("CONFIGURATION.md")
+
+        for field in self.FIELDS:
+            assert re.search(
+                rf"^\| \**`{field}`\** ", reference, re.MULTILINE
+            ), f"{field} missing from the fields table"
+            assert f"| `{field.upper()}`" in reference, f"{field.upper()} missing from the variable mapping"
+
+    @pytest.mark.unit
+    def test_template_comments_are_recorded_as_shipped(self):
+        """
+        An install only gets its stale comments refreshed when the text it holds is
+        known to have shipped, so every wording has to be recorded before it is replaced.
+        """
+        lines = self._read("configs/config.yml").split("\n")
+        missing = {
+            name: fingerprint
+            for name, start, end in comment_regions(lines)
+            if (fingerprint := comment_fingerprint(name, lines[start:end])) not in SHIPPED_COMMENT_FINGERPRINTS
+        }
+
+        assert not missing, f"add to SHIPPED_COMMENT_FINGERPRINTS in src/config_template_history.py: {missing}"

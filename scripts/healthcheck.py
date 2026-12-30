@@ -44,7 +44,7 @@ def _probe_process() -> int:
 
 def main() -> int:
     """Choose the probe based on configuration and run it."""
-    # load_config logs warnings (e.g. env vars defined but empty). Docker captures a
+    # load_config logs warnings (e.g. play stats asked of a source without them). Docker captures a
     # probe's output into the health log on every tick, so a liveness check must stay
     # silent unless it has something to say about health itself.
     logging.disable(logging.CRITICAL)

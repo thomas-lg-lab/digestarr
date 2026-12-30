@@ -1,19 +1,27 @@
 """Configuration module for loading and validating application settings from YAML."""
 
+import hashlib
 import logging
 import os
 import re
-from collections.abc import Mapping
+import shutil
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TypedDict, cast
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from config_template_history import SHIPPED_COMMENT_FINGERPRINTS
 
 # Type definitions for configuration
 
 
 class ConfigInput(TypedDict, total=False):
+    media_source: str
+    tracearr_url: str
+    tracearr_api_key: str
     tautulli_url: str
     tautulli_api_key: str
     days_back: int
@@ -45,6 +53,7 @@ MEDIA_SOURCE_TAUTULLI = "tautulli"
 MEDIA_SOURCE_TRACEARR = "tracearr"
 _VALID_MEDIA_SOURCES = [MEDIA_SOURCE_TAUTULLI, MEDIA_SOURCE_TRACEARR]
 _VALID_MEDIA_SERVER_TYPES = ["plex", "jellyfin", "emby"]
+_PLEX_DEFAULT_PORT = 32400
 _REQUIRED_BY_SOURCE = {
     MEDIA_SOURCE_TAUTULLI: {"tautulli_url", "tautulli_api_key"},
     MEDIA_SOURCE_TRACEARR: {"tracearr_url", "tracearr_api_key"},
@@ -61,6 +70,12 @@ DEFAULT_CONFIG_PATH = "/app/configs/config.yml"
 # keys a given version understands.
 DEFAULT_CONFIG_TEMPLATE_PATH = "/app/config.yml.default"
 TOP_LEVEL_KEY_PATTERN = re.compile(r"^([a-z_][a-z0-9_]*):", re.MULTILINE)
+_UPGRADE_HEADER = (
+    "# ---------------------------------------------------------------------------\n"
+    "# Added automatically on upgrade: settings this version understands that were\n"
+    "# missing from your config. Edit or remove them as you would any other field.\n"
+    "# ---------------------------------------------------------------------------\n"
+)
 
 type ConfigScalar = str | int | float | bool | None
 type ConfigValue = ConfigScalar | list["ConfigValue"] | dict[str, "ConfigValue"]
@@ -208,7 +223,8 @@ def _expand_env_vars(data: Mapping[str, ConfigValue]) -> dict[str, ConfigValue]:
 
     For optional fields:
     - Undefined env vars: Silently omitted (Pydantic defaults apply)
-    - Empty env vars: Logs WARNING and omitted (possible config mistake)
+    - Empty env vars: Omitted too, with a DEBUG line. Templates that define every
+      variable (Unraid) leave the unused ones blank, so this is not a mistake.
     For required fields: Undefined/empty env vars are kept and caught by validation.
 
     Args:
@@ -233,7 +249,7 @@ def _expand_env_vars(data: Mapping[str, ConfigValue]) -> dict[str, ConfigValue]:
                 if key in REQUIRED_FIELDS:
                     expanded[key] = expanded_value
                 else:
-                    logger.warning(
+                    logger.debug(
                         "Environment variable for field '%s' is defined but empty. Using default value instead.",
                         key,
                     )
@@ -255,6 +271,29 @@ def _expand_env_vars(data: Mapping[str, ConfigValue]) -> dict[str, ConfigValue]:
             expanded[key] = value
 
     return expanded
+
+
+def _media_server_type_from_url(url: str) -> str | None:
+    """
+    Name the server a URL plainly belongs to, or None when it could be any of them.
+
+    A server named in the host or path settles it (app.plex.tv, http://jellyfin:8096,
+    https://example.com/emby), as a word of its own: complex.lan names no server.
+    Failing that, only Plex has a port of its own: Jellyfin and Emby both listen on 8096.
+    """
+    try:
+        parts = urlsplit(url if "://" in url else f"//{url}")
+        port = parts.port
+    except ValueError:
+        return None
+
+    words = set(re.split(r"[^a-z]+", f"{parts.hostname or ''}{parts.path}".lower()))
+    named = [server_type for server_type in _VALID_MEDIA_SERVER_TYPES if server_type in words]
+    if len(named) == 1:
+        return named[0]
+    if not named and port == _PLEX_DEFAULT_PORT:
+        return "plex"
+    return None
 
 
 class Config(BaseModel):
@@ -293,7 +332,7 @@ class Config(BaseModel):
     # Discord Configuration (Optional)
     discord_webhook_url: str | None = Field(None, description="Discord webhook URL for notifications")
 
-    # Plex Configuration (Optional)
+    # Media server links (Optional)
     media_server_url: str = Field(
         "https://app.plex.tv",
         description="Media server URL used to build deep links (Plex, Jellyfin or Emby)",
@@ -306,7 +345,8 @@ class Config(BaseModel):
         "jellyfin",
         description=(
             "Server media_server_url points at, whose copy is kept when a title is on several "
-            f"servers ({', '.join(_VALID_MEDIA_SERVER_TYPES)})"
+            f"servers ({', '.join(_VALID_MEDIA_SERVER_TYPES)}); read from media_server_url when "
+            "not set, and jellyfin when the URL does not tell"
         ),
     )
     tracearr_server_id: str | None = Field(
@@ -445,24 +485,29 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def warn_media_server_type_left_to_default(self) -> Config:
+    def derive_media_server_type(self) -> Config:
         """
-        Warn when the server type was never stated and the URL does not look like Jellyfin.
+        Read the server type from media_server_url when it was never stated.
 
-        media_server_url defaults to Plex and media_server_type to Jellyfin, so leaving
-        both alone can keep a copy of a shared title that Plex cannot open. An address
-        such as http://10.0.0.2:32400 does not tell which server it is.
+        The two settings describe the same server, so a default of their own for each
+        could contradict the other: the untouched configuration would pair Plex's URL
+        with another server's type. An address such as http://10.0.0.2:8096 does not
+        tell which server it is; the field default then stands, and Tracearr installs,
+        the only ones the type matters to, are told to state it.
         """
-        if (
-            self.media_source == MEDIA_SOURCE_TRACEARR
-            and "media_server_type" not in self.model_fields_set
-            and "jellyfin" not in self.media_server_url.lower()
-        ):
+        if "media_server_type" in self.model_fields_set:
+            return self
+
+        derived = _media_server_type_from_url(self.media_server_url)
+        if derived:
+            self.media_server_type = derived
+        elif self.media_source == MEDIA_SOURCE_TRACEARR:
             logger.warning(
-                "media_server_type is not set, so 'jellyfin' is assumed for media_server_url (%s); if it "
-                "is a Plex or Emby server, set media_server_type or links to titles shared between "
-                "servers may not open",
+                "media_server_type is not set and media_server_url (%s) does not tell which server it "
+                "is, so '%s' is assumed; if it is another server, set media_server_type or links to "
+                "titles shared between servers may not open",
                 self.media_server_url,
+                self.media_server_type,
             )
         return self
 
@@ -518,6 +563,139 @@ def _extract_key_blocks(template: str) -> dict[str, str]:
     return blocks
 
 
+def comment_fingerprint(name: str, comment_lines: Sequence[str]) -> str:
+    """Identify a comment region a template version shipped, by its name and its text."""
+    return hashlib.sha256("\n".join([name, *comment_lines]).encode("utf-8")).hexdigest()[:16]
+
+
+# Hyphenated, so that it cannot be mistaken for a key.
+FILE_HEADER_REGION = "file-header"
+
+
+def preamble_region(key: str) -> str:
+    """Name of the detached comments (section banner, notes) that lead up to a key."""
+    return f"preamble:{key}"
+
+
+def comment_regions(lines: Sequence[str]) -> list[tuple[str, int, int]]:
+    """
+    Locate every comment region of a config file, as (name, start, end) line ranges.
+
+    Three kinds, so that each can be told apart from what a user wrote: the comments
+    attached to a key (named after the key), the detached comments leading up to
+    those (its preamble: a section banner, a note) and the banner that opens the file.
+
+    Args:
+        lines: The file, split on newlines
+
+    Returns:
+        The regions in file order; end is exclusive, and an attached region ends on its key line
+    """
+    upgrade_header = _UPGRADE_HEADER.splitlines()
+    regions: list[tuple[str, int, int]] = []
+
+    for index, line in enumerate(lines):
+        match = TOP_LEVEL_KEY_PATTERN.match(line)
+        if not match:
+            continue
+        key = match.group(1)
+
+        attached = index
+        while attached > 0 and lines[attached - 1].startswith("#"):
+            attached -= 1
+        # The upgrade header is written flush against the first key it introduces,
+        # and what precedes it is where the user's own file ended.
+        if lines[attached : attached + len(upgrade_header)] == upgrade_header:
+            regions.append((key, attached + len(upgrade_header), index))
+            continue
+
+        preamble = attached
+        while preamble > 0 and (not lines[preamble - 1].strip() or lines[preamble - 1].startswith("#")):
+            preamble -= 1
+        if preamble == 0 and attached > 0 and lines[0].startswith("#"):
+            preamble = next(i for i in range(attached) if not lines[i].strip())
+            regions.append((FILE_HEADER_REGION, 0, preamble))
+
+        # A blank gap is not a region: filling one would plant section banners among
+        # keys that an upgrade appended in another order than the template's.
+        if any(lines[i].startswith("#") for i in range(preamble, attached)):
+            regions.append((preamble_region(key), preamble, attached))
+        regions.append((key, attached, index))
+
+    return regions
+
+
+def _refresh_shipped_comments(existing: str, template: str) -> tuple[str, list[str], list[str]]:
+    """
+    Bring the comments of a config file up to the installed version's wording.
+
+    A region is rewritten only when nothing in it can be the user's: it is, byte for
+    byte, what an earlier version shipped under that name. The comments attached to
+    a key also need its line to still be the template's, and a key this version no
+    longer reads goes with them when it is still the reference it shipped as.
+
+    Args:
+        existing: Full text of the user's config.yml
+        template: Full text of the installed version's template
+
+    Returns:
+        The updated text, the regions rewritten and the retired keys removed
+    """
+    lines = existing.split("\n")
+    template_lines = template.split("\n")
+    template_regions = comment_regions(template_lines)
+    wanted = {name: template_lines[start:end] for name, start, end in template_regions}
+    key_lines = {name: template_lines[end] for name, _, end in template_regions if name.isidentifier()}
+    refreshed: list[str] = []
+    removed: list[str] = []
+
+    # Bottom-up, so that a replacement does not shift the lines still to visit.
+    for name, start, end in reversed(comment_regions(lines)):
+        current = lines[start:end]
+        if comment_fingerprint(name, current) not in SHIPPED_COMMENT_FINGERPRINTS:
+            continue
+
+        if name in wanted:
+            if current != wanted[name] and (name not in key_lines or lines[end] == key_lines[name]):
+                lines[start:end] = wanted[name]
+                refreshed.append(name)
+        elif name.isidentifier() and lines[end] == f"{name}: ${{{name.upper()}}}":
+            blank_above = start > 0 and not lines[start - 1].strip()
+            del lines[start - blank_above : end + 1]
+            removed.append(name)
+
+    return "\n".join(lines), refreshed[::-1], removed[::-1]
+
+
+def _refresh_config_comments(config_file: Path, existing: str, template: str) -> str:
+    """
+    Rewrite config.yml with refreshed comments, and return the text now on disk.
+
+    Purely cosmetic, so a failure leaves the file as it was.
+    """
+    updated, refreshed, removed = _refresh_shipped_comments(existing, template)
+    if not refreshed and not removed:
+        return existing
+
+    # Written beside the file and moved over it: a crash mid-write must not leave a
+    # truncated config behind.
+    temporary = config_file.with_name(f"{config_file.name}.tmp")
+    try:
+        temporary.write_text(updated, encoding="utf-8")
+        shutil.copymode(config_file, temporary)
+        temporary.replace(config_file)
+    except OSError as e:
+        temporary.unlink(missing_ok=True)
+        logger.debug("Could not refresh the comments of %s: %s", config_file, e)
+        return existing
+
+    if refreshed:
+        logger.info("Refreshed outdated comments in %s: %s", config_file, ", ".join(refreshed))
+    if removed:
+        logger.info("Removed settings this version no longer reads from %s: %s", config_file, ", ".join(removed))
+    return updated
+
+
 def sync_missing_config_keys(
     config_path: str = DEFAULT_CONFIG_PATH,
     template_path: str = DEFAULT_CONFIG_TEMPLATE_PATH,
@@ -530,8 +708,10 @@ def sync_missing_config_keys(
     variables reach the app only through ${VAR} references inside that file, those
     settings would otherwise be silently unreachable.
 
-    Existing content is never modified - keys are only appended, with the comments
-    that document them.
+    Keys are only appended, with the comments that document them. Nothing the user
+    wrote is modified: the one change to existing content is to what an earlier
+    version shipped and the user left as it was. Those comments are brought up to
+    date, and a key this version no longer reads is removed.
 
     Args:
         config_path: Path to the user's config.yml
@@ -549,31 +729,26 @@ def sync_missing_config_keys(
         return []
 
     try:
-        existing = config_file.read_text()
-        template = template_file.read_text()
+        existing = config_file.read_text(encoding="utf-8")
+        template = template_file.read_text(encoding="utf-8")
     except OSError as e:
         logger.warning("Could not compare config with the bundled template: %s", e)
         return []
 
-    existing_keys = set(TOP_LEVEL_KEY_PATTERN.findall(existing))
     blocks = _extract_key_blocks(template)
+    existing = _refresh_config_comments(config_file, existing, template)
+    existing_keys = set(TOP_LEVEL_KEY_PATTERN.findall(existing))
     missing = [key for key in blocks if key not in existing_keys]
 
     if not missing:
         return []
 
-    header = (
-        "# ---------------------------------------------------------------------------\n"
-        "# Added automatically on upgrade: settings this version understands that were\n"
-        "# missing from your config. Edit or remove them as you would any other field.\n"
-        "# ---------------------------------------------------------------------------\n"
-    )
     addition = "\n\n".join(blocks[key] for key in missing)
     separator = "" if existing.endswith("\n") else "\n"
 
     try:
         with config_file.open("a", encoding="utf-8") as f:
-            f.write(f"{separator}\n{header}{addition}\n")
+            f.write(f"{separator}\n{_UPGRADE_HEADER}{addition}\n")
     except OSError as e:
         logger.warning(
             "New settings (%s) are missing from %s and could not be added automatically: %s. "
