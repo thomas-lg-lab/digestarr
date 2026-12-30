@@ -1681,6 +1681,53 @@ class TestTitlesReportedEarlier:
 
         assert _client(transport, monkeypatch).get_items_added_since(_cutoff()) == []
 
+    @pytest.mark.unit
+    def test_a_third_server_that_had_the_title_makes_both_new_copies_old_news(self, monkeypatch):
+        rows = [_on("jellyfin", _movie("jf-10", "m-1"), "srv-jf"), _on("plex", _movie("10", "m-1"), "srv-plex")]
+        transport = self._transport(rows, [self._copy("srv-plex-2", 30)], servers=("srv-plex", "srv-jf", "srv-plex-2"))
+
+        assert _client(transport, monkeypatch).get_items_added_since(_cutoff()) == []
+
+    @pytest.mark.unit
+    def test_the_episodes_left_of_one_import_stay_one_entry(self, monkeypatch):
+        """The first and last episodes are further apart than a burst allows once the others are gone."""
+        start = datetime.now(UTC) - timedelta(days=1)
+        gap = timedelta(seconds=BURST_GAP_SECONDS - 60)
+        rows = [
+            _on("jellyfin", _episode(f"jf-{n}", f"ep-{n}", start + n * gap, "jf-season", "jf-show"), "srv-jf")
+            for n in range(4)
+        ]
+        media = {f"ep-{n}": {"availability": [self._copy("srv-plex", 30)]} for n in (1, 2)}
+        transport = FakeTransport([{"data": rows, "meta": {}}], media=media, servers=("srv-plex", "srv-jf"))
+
+        items = _client(transport, monkeypatch).get_items_added_since(_cutoff())
+
+        assert [(i["media_type"], i["rating_key"]) for i in items] == [("season", "jf-season")]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "availability",
+        [
+            pytest.param(["srv-plex"], id="a copy that is not an object"),
+            pytest.param([{"server_id": "srv-plex", "added_at": 1700000000}], id="a date that is not text"),
+            pytest.param([{"server_id": "srv-plex", "added_at": "2020-01-01T00:00:00"}], id="a date without an offset"),
+        ],
+    )
+    def test_an_unreadable_availability_keeps_the_title(self, monkeypatch, availability):
+        assert len(self._items(monkeypatch, availability)) == 1
+
+    @pytest.mark.unit
+    def test_too_many_titles_to_check_are_all_kept(self, monkeypatch, caplog):
+        monkeypatch.setattr("src.tracearr_client.MAX_AVAILABILITY_LOOKUPS", 1)
+        rows = [_on("jellyfin", _movie(f"jf-{n}", f"m-{n}"), "srv-jf") for n in (1, 2)]
+        transport = self._transport(rows, [self._copy("srv-plex", 30)])
+
+        items = _client(transport, monkeypatch).get_items_added_since(_cutoff())
+
+        assert len(items) == 2
+        assert "/media/m-1" not in transport.calls
+        assert "may be reported again" in caplog.text
+
 
 class TestRateLimit:
     """Tracearr allows a key 240 requests a minute, which a large import can exceed."""

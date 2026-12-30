@@ -36,6 +36,9 @@ REQUEST_TIMEOUT_SECONDS = 15
 # Tracearr allows a key 240 requests a minute and answers 429 with the seconds left
 # until that minute ends. Waiting longer than two of them means something else is wrong.
 MAX_RATE_LIMIT_WAIT_SECONDS = 120
+# Each lookup is one request, so this many take about four minutes at that rate. A
+# window holding more is a library being imported, where a longer run buys little.
+MAX_AVAILABILITY_LOOKUPS = 1000
 
 # Episodes added within this gap of each other count as one burst. Measured against a
 # real library: genuine bulk imports keep consecutive additions within ~6 minutes,
@@ -66,6 +69,16 @@ class TracearrLibraryItem(BaseModel):
     rating_key: str | None = None
     parent_rating_key: str | None = None
     grandparent_rating_key: str | None = None
+
+
+class TracearrAvailability(BaseModel):
+    """One server's copy of a title, from the availability list of /media/{id}."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    server_id: str | None = None
+    added_at: str | None = None
+    removed_at: str | None = None
 
 
 class TracearrHistoryUser(BaseModel):
@@ -316,13 +329,15 @@ class TracearrClient:
             if r.rating_key not in covered.get(r.media_type, ())
             and (r.media_type == "episode" or r.media_id not in covered_ids)
         ]
-        news = self._drop_titles_reported_earlier(news, cutoff)
+        reported = self._titles_reported_earlier(news, cutoff)
 
         items = [
             self._passthrough_entry(row)
-            for row in self._drop_copies_on_other_servers([r for r in news if r.media_type != "episode"])
+            for row in self._drop_copies_on_other_servers(
+                [r for r in news if r.media_type != "episode" and r.media_id not in reported]
+            )
         ]
-        items.extend(self._group_episodes([r for r in news if r.media_type == "episode"]))
+        items.extend(self._group_episodes([r for r in news if r.media_type == "episode"], reported))
 
         # Newest first, matching the order the summary expects.
         items.sort(key=lambda i: int(i.get("added_at", 0)), reverse=True)
@@ -358,64 +373,84 @@ class TracearrClient:
                 ", ".join(sorted(candidates)),
             )
 
-    def _has_several_servers(self) -> bool:
-        """Tell whether Tracearr covers more than one media server."""
+    def _server_count(self) -> int:
+        """Count the media servers Tracearr covers, 0 when it cannot say."""
         try:
-            return len(self._request("/servers").get("data") or []) > 1
+            return len(self._request("/servers").get("data") or [])
         except (requests.RequestException, ValueError) as e:
             logger.debug("Could not list Tracearr's servers: %s", self._sanitize_error(e))
-            return False
+            return 0
 
-    def _was_on_another_server_before(self, row: TracearrLibraryItem, cutoff: datetime) -> bool:
+    def _was_on_another_server_before(self, media_id: str, new_on: set[str | None], cutoff: datetime) -> bool:
         """
-        Tell whether another server held this row's title before the window opened.
+        Tell whether a server outside ``new_on`` held this title before the window opened.
 
         A copy removed before the window does not count: the title was gone, so its
         return is news, as it is on a single server.
         """
-        if not row.media_id or not row.server_id:
-            return False
         try:
-            for copy in self._media_by_id(row.media_id).get("availability") or []:
-                added_at, removed_at = copy.get("added_at"), copy.get("removed_at")
-                if copy.get("server_id") == row.server_id or not added_at:
+            for raw in self._media_by_id(media_id).get("availability") or []:
+                copy = self._validate_response(raw, TracearrAvailability)
+                if copy.server_id in new_on or not copy.added_at:
                     continue
-                if _parse_iso(added_at) < cutoff and not (removed_at and _parse_iso(removed_at) < cutoff):
+                if _parse_iso(copy.added_at) < cutoff and not (
+                    copy.removed_at and _parse_iso(copy.removed_at) < cutoff
+                ):
                     return True
-        except (requests.RequestException, ValueError) as e:
-            logger.debug("Could not read where %r is available: %s", row.title, self._sanitize_error(e))
+        # TypeError: a timestamp without an offset does not compare to the cutoff.
+        except (requests.RequestException, ValueError, TypeError) as e:
+            logger.debug("Could not read where %s is available: %s", media_id, self._sanitize_error(e))
         return False
 
-    def _drop_titles_reported_earlier(
-        self, rows: list[TracearrLibraryItem], cutoff: datetime
-    ) -> list[TracearrLibraryItem]:
+    def _titles_reported_earlier(self, rows: list[TracearrLibraryItem], cutoff: datetime) -> set[str]:
         """
-        Drop the rows of titles an earlier digest reported from another server.
+        Find the titles an earlier digest reported from another server.
 
         Servers rarely add a shared title at the same moment, and a copy that lands
         after the other one's digest would be announced a second time. The feed stops
         at the cutoff, so the older copy is looked up on the title itself; a title the
-        window holds on two servers needs no lookup, neither copy being older.
+        window holds on every server needs no lookup, no copy being older.
+
+        This takes a copy older than the window as reported, which holds only while
+        each digest starts where the previous one ended.
 
         Args:
             rows: Every row within the window
             cutoff: Start of the window
 
         Returns:
-            The rows of titles new to every server, in their original order
+            Media ids of the titles that are not new to every server
         """
-        servers: dict[str, set[str | None]] = {}
+        new_on: dict[str, set[str | None]] = {}
         for row in rows:
             if row.media_id:
-                servers.setdefault(row.media_id, set()).add(row.server_id)
-        on_one_server = {media_id for media_id, held_by in servers.items() if len(held_by) == 1}
+                new_on.setdefault(row.media_id, set()).add(row.server_id)
+        if self.server_id or not new_on:
+            return set()
 
-        if self.server_id or not on_one_server or not self._has_several_servers():
-            return rows
+        server_count = self._server_count()
+        # A row that names no server cannot tell which of the copies is its own.
+        to_check = {
+            media_id: held_by
+            for media_id, held_by in new_on.items()
+            if None not in held_by and len(held_by) < server_count
+        }
+        if len(to_check) > MAX_AVAILABILITY_LOOKUPS:
+            logger.warning(
+                "%d titles to check against the other servers, more than the %d allowed; "
+                "titles they already had may be reported again",
+                len(to_check),
+                MAX_AVAILABILITY_LOOKUPS,
+            )
+            return set()
 
-        kept = [r for r in rows if r.media_id not in on_one_server or not self._was_on_another_server_before(r, cutoff)]
-        logger.debug("Dropped %d rows of titles another server already had", len(rows) - len(kept))
-        return kept
+        reported = {
+            media_id
+            for media_id, held_by in to_check.items()
+            if self._was_on_another_server_before(media_id, held_by, cutoff)
+        }
+        logger.debug("%d titles in the window were already on another server", len(reported))
+        return reported
 
     def _drop_copies_on_other_servers(self, rows: list[TracearrLibraryItem]) -> list[TracearrLibraryItem]:
         """
@@ -439,7 +474,7 @@ class TracearrClient:
 
         return [r for r in rows if not r.media_id or self._server_rank(r) == kept_server[r.media_id]]
 
-    def _group_episodes(self, episodes: list[TracearrLibraryItem]) -> list[MediaItem]:
+    def _group_episodes(self, episodes: list[TracearrLibraryItem], reported: set[str]) -> list[MediaItem]:
         """
         Collapse episode rows the way Plex's recently-added hub does.
 
@@ -459,6 +494,7 @@ class TracearrClient:
 
         Args:
             episodes: Episode rows within the window, from every server
+            reported: Media ids of the episodes an earlier digest reported
 
         Returns:
             Grouped and enriched media items
@@ -471,7 +507,12 @@ class TracearrClient:
         bursts: list[list[TracearrLibraryItem]] = []
         for show_episodes in by_show.values():
             show_episodes.sort(key=lambda e: _parse_iso(e.added_at))
-            bursts.extend(_split_into_bursts(show_episodes))
+            # Taken out once the bursts are split: the gaps they leave would otherwise
+            # break one import into several entries.
+            for burst in _split_into_bursts(show_episodes):
+                fresh = [e for e in burst if e.media_id not in reported]
+                if fresh:
+                    bursts.append(fresh)
         bursts.sort(key=lambda b: (-_BREADTH[_burst_media_type(b)], self._server_rank(b[0])))
 
         grouped: list[MediaItem] = []
