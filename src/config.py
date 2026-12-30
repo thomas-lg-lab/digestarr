@@ -278,8 +278,8 @@ def _media_server_type_from_url(url: str) -> str | None:
     Name the server a URL plainly belongs to, or None when it could be any of them.
 
     A server named in the host or path settles it (app.plex.tv, http://jellyfin:8096,
-    https://example.com/emby). Failing that, only Plex has a port of its own: Jellyfin
-    and Emby both listen on 8096.
+    https://example.com/emby), as a word of its own: complex.lan names no server.
+    Failing that, only Plex has a port of its own: Jellyfin and Emby both listen on 8096.
     """
     try:
         parts = urlsplit(url if "://" in url else f"//{url}")
@@ -287,8 +287,8 @@ def _media_server_type_from_url(url: str) -> str | None:
     except ValueError:
         return None
 
-    address = f"{parts.hostname or ''}{parts.path}".lower()
-    named = [server_type for server_type in _VALID_MEDIA_SERVER_TYPES if server_type in address]
+    words = set(re.split(r"[^a-z]+", f"{parts.hostname or ''}{parts.path}".lower()))
+    named = [server_type for server_type in _VALID_MEDIA_SERVER_TYPES if server_type in words]
     if len(named) == 1:
         return named[0]
     if not named and port == _PLEX_DEFAULT_PORT:

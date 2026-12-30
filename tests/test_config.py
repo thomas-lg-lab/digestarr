@@ -1429,6 +1429,9 @@ class TestMediaServerType:
             ("http://jellyfin:32400", "jellyfin"),
             ("http://10.0.0.2:8096", "jellyfin"),
             ("http://plex-and-emby.example.com", "jellyfin"),
+            ("http://plex2.example.com", "plex"),
+            ("http://complex.lan:8096", "jellyfin"),
+            ("https://media.simplex.net", "jellyfin"),
             ("http://10.0.0.2:not-a-port", "jellyfin"),
         ],
     )
