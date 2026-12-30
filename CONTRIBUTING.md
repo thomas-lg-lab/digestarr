@@ -100,7 +100,7 @@ Copy the example environment file and fill in your values:
 
 ```bash
 cp .env.example .env
-# Edit .env with your Tautulli URL and API key
+# Edit .env with your media source's URL and API key
 ```
 
 Use the same app start command as devcontainer:
