@@ -33,6 +33,9 @@ MAX_PAGES = 50
 MAX_SEND_RETRIES = 3
 RETRY_BACKOFF_BASE = 2
 REQUEST_TIMEOUT_SECONDS = 15
+# Tracearr allows a key 240 requests a minute and answers 429 with the seconds left
+# until that minute ends. Waiting longer than two of them means something else is wrong.
+MAX_RATE_LIMIT_WAIT_SECONDS = 120
 
 # Episodes added within this gap of each other count as one burst. Measured against a
 # real library: genuine bulk imports keep consecutive additions within ~6 minutes,
@@ -126,7 +129,7 @@ class TracearrClient:
         self.preferred_server_id = preferred_server_id
         # Enrichment caches, keyed by media id. Scoped to the client instance so a
         # scheduled run starts fresh rather than serving a stale library shape.
-        self._show_cache: dict[str, dict[str, Any]] = {}
+        self._media_cache: dict[str, dict[str, Any]] = {}
         self._season_cache: dict[str, list[dict[str, Any]]] = {}
         self._episode_index: dict[str, tuple[int | None, int | None]] = {}
         # Plex rating key -> Tracearr media uuid, harvested from the show and season
@@ -204,7 +207,7 @@ class TracearrClient:
                 last_exception = e
                 safe_error = self._sanitize_error(e)
                 if attempt < MAX_SEND_RETRIES - 1:
-                    wait_time = RETRY_BACKOFF_BASE**attempt
+                    wait_time = _retry_after_seconds(e) or RETRY_BACKOFF_BASE**attempt
                     logger.warning(
                         "Request failed for %s (attempt %d/%d): %s. Retrying in %ds...",
                         path,
@@ -293,27 +296,33 @@ class TracearrClient:
         """
         self._request_count = 0
         rows = self._iter_recent_rows(cutoff)
-
-        episodes = [r for r in rows if r.media_type == "episode"]
         self._index_media_ids(rows)
+        self._warn_if_preferred_server_is_ambiguous(rows)
 
         # A bulk import shows up in Tracearr as the episodes *and* their season and
         # show rows. Plex reports one entry for the lot, so the rows already covered
-        # by a grouped episode burst are dropped rather than counted twice.
-        covered_shows = {r.grandparent_rating_key for r in episodes if r.grandparent_rating_key}
-        covered_seasons = {r.parent_rating_key for r in episodes if r.parent_rating_key}
+        # by a grouped episode burst are dropped rather than counted twice. Another
+        # server's rows for the same show or season are covered too, which only the
+        # canonical id can tell.
+        episodes = [r for r in rows if r.media_type == "episode"]
+        covered = {
+            "show": {r.grandparent_rating_key for r in episodes if r.grandparent_rating_key},
+            "season": {r.parent_rating_key for r in episodes if r.parent_rating_key},
+        }
+        covered_ids = {self._media_id_by_key.get(key) for keys in covered.values() for key in keys} - {None}
+        news = [
+            r
+            for r in rows
+            if r.rating_key not in covered.get(r.media_type, ())
+            and (r.media_type == "episode" or r.media_id not in covered_ids)
+        ]
+        news = self._drop_titles_reported_earlier(news, cutoff)
 
-        self._warn_if_preferred_server_is_ambiguous(rows)
-
-        items: list[MediaItem] = []
-        for row in self._drop_copies_on_other_servers([r for r in rows if r.media_type != "episode"]):
-            if row.media_type == "show" and row.rating_key in covered_shows:
-                continue
-            if row.media_type == "season" and row.rating_key in covered_seasons:
-                continue
-            items.append(self._passthrough_entry(row))
-
-        items.extend(self._group_episodes(episodes))
+        items = [
+            self._passthrough_entry(row)
+            for row in self._drop_copies_on_other_servers([r for r in news if r.media_type != "episode"])
+        ]
+        items.extend(self._group_episodes([r for r in news if r.media_type == "episode"]))
 
         # Newest first, matching the order the summary expects.
         items.sort(key=lambda i: int(i.get("added_at", 0)), reverse=True)
@@ -348,6 +357,65 @@ class TracearrClient:
                 self.preferred_server_type,
                 ", ".join(sorted(candidates)),
             )
+
+    def _has_several_servers(self) -> bool:
+        """Tell whether Tracearr covers more than one media server."""
+        try:
+            return len(self._request("/servers").get("data") or []) > 1
+        except (requests.RequestException, ValueError) as e:
+            logger.debug("Could not list Tracearr's servers: %s", self._sanitize_error(e))
+            return False
+
+    def _was_on_another_server_before(self, row: TracearrLibraryItem, cutoff: datetime) -> bool:
+        """
+        Tell whether another server held this row's title before the window opened.
+
+        A copy removed before the window does not count: the title was gone, so its
+        return is news, as it is on a single server.
+        """
+        if not row.media_id or not row.server_id:
+            return False
+        try:
+            for copy in self._media_by_id(row.media_id).get("availability") or []:
+                added_at, removed_at = copy.get("added_at"), copy.get("removed_at")
+                if copy.get("server_id") == row.server_id or not added_at:
+                    continue
+                if _parse_iso(added_at) < cutoff and not (removed_at and _parse_iso(removed_at) < cutoff):
+                    return True
+        except (requests.RequestException, ValueError) as e:
+            logger.debug("Could not read where %r is available: %s", row.title, self._sanitize_error(e))
+        return False
+
+    def _drop_titles_reported_earlier(
+        self, rows: list[TracearrLibraryItem], cutoff: datetime
+    ) -> list[TracearrLibraryItem]:
+        """
+        Drop the rows of titles an earlier digest reported from another server.
+
+        Servers rarely add a shared title at the same moment, and a copy that lands
+        after the other one's digest would be announced a second time. The feed stops
+        at the cutoff, so the older copy is looked up on the title itself; a title the
+        window holds on two servers needs no lookup, neither copy being older.
+
+        Args:
+            rows: Every row within the window
+            cutoff: Start of the window
+
+        Returns:
+            The rows of titles new to every server, in their original order
+        """
+        servers: dict[str, set[str | None]] = {}
+        for row in rows:
+            if row.media_id:
+                servers.setdefault(row.media_id, set()).add(row.server_id)
+        on_one_server = {media_id for media_id, held_by in servers.items() if len(held_by) == 1}
+
+        if self.server_id or not on_one_server or not self._has_several_servers():
+            return rows
+
+        kept = [r for r in rows if r.media_id not in on_one_server or not self._was_on_another_server_before(r, cutoff)]
+        logger.debug("Dropped %d rows of titles another server already had", len(rows) - len(kept))
+        return kept
 
     def _drop_copies_on_other_servers(self, rows: list[TracearrLibraryItem]) -> list[TracearrLibraryItem]:
         """
@@ -476,11 +544,11 @@ class TracearrClient:
             )
         return self._to_media_item(row)
 
-    def _show_by_media_id(self, media_id: str) -> dict[str, Any]:
-        """Fetch a show's canonical record, cached per media id."""
-        if media_id not in self._show_cache:
-            self._show_cache[media_id] = self._request(f"/media/{media_id}")
-        return self._show_cache[media_id]
+    def _media_by_id(self, media_id: str) -> dict[str, Any]:
+        """Fetch a title's canonical record, cached per media id."""
+        if media_id not in self._media_cache:
+            self._media_cache[media_id] = self._request(f"/media/{media_id}")
+        return self._media_cache[media_id]
 
     def _show_for_key(self, show_key: str | None) -> dict[str, Any]:
         """
@@ -496,7 +564,7 @@ class TracearrClient:
         if not media_id:
             return {}
         try:
-            return self._show_by_media_id(media_id)
+            return self._media_by_id(media_id)
         except (requests.RequestException, ValueError) as e:
             logger.debug("Could not resolve show %s: %s", show_key, self._sanitize_error(e))
             return {}
@@ -575,13 +643,8 @@ class TracearrClient:
             return {}
 
         try:
-            episode_media = self._request(f"/media/{episode.media_id}")
-            show_id = episode_media.get("show_media_id")
-            if not show_id:
-                return {}
-            if show_id not in self._show_cache:
-                self._show_cache[show_id] = self._request(f"/media/{show_id}")
-            return self._show_cache[show_id]
+            show_id = self._media_by_id(episode.media_id).get("show_media_id")
+            return self._media_by_id(show_id) if show_id else {}
         except (requests.RequestException, ValueError) as e:
             # Non-fatal by design: a plain title beats a failed run.
             logger.debug("Could not resolve the show for %r: %s", episode.title, self._sanitize_error(e))
@@ -861,6 +924,17 @@ def _burst_media_type(burst: list[TracearrLibraryItem]) -> str:
     if len({e.parent_rating_key for e in burst if e.parent_rating_key}) > 1:
         return "show"
     return "season" if len(burst) > 1 else "episode"
+
+
+def _retry_after_seconds(error: requests.RequestException) -> int | None:
+    """Return how long a rate-limited response asks to wait, when it says so."""
+    response = error.response
+    if response is None or response.status_code != 429:
+        return None
+    try:
+        return min(max(1, int(response.headers.get("Retry-After", ""))), MAX_RATE_LIMIT_WAIT_SECONDS)
+    except ValueError:
+        return None
 
 
 def _to_iso(value: datetime) -> str:

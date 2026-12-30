@@ -44,8 +44,9 @@ def _episode(rating_key, media_id, added, season_key="2982", show_key="2947", ti
 class FakeTransport:
     """Serves canned Tracearr responses and records what was asked for."""
 
-    def __init__(self, pages, media=None, children=None, fail_paths=()):
+    def __init__(self, pages, media=None, children=None, fail_paths=(), servers=()):
         self.pages = pages
+        self.servers = [{"server_id": server_id} for server_id in servers]
         self.media = media or {}
         self.children = children or {}
         self.fail_paths = set(fail_paths)
@@ -66,6 +67,8 @@ class FakeTransport:
             cursor = (params or {}).get("cursor")
             index = 0 if cursor is None else int(cursor)
             return _Response(self.pages[index])
+        if path == "/servers":
+            return _Response({"data": self.servers})
         if path.endswith("/children"):
             return _Response({"data": self.children.get(path.split("/")[2], [])})
         return _Response(self.media.get(path.split("/")[2], {}))
@@ -1479,6 +1482,20 @@ class TestSeveralServers:
         assert [(i["media_type"], i["server_type"], i["rating_key"]) for i in items] == [("season", "plex", "2982")]
 
     @pytest.mark.unit
+    def test_the_other_servers_show_and_season_rows_are_covered_by_the_episodes(self, monkeypatch):
+        """Jellyfin is preferred, yet the episodes in the window are Plex's: one entry, not three."""
+        added = datetime.now(UTC) - timedelta(days=1)
+        show = {**_movie("jf-show", SHOW_ID, title="Severance"), "media_type": "show"}
+        season = {**_movie("jf-season", SEASON1_ID), "media_type": "season", "parent_rating_key": "jf-show"}
+        rows = [_on("jellyfin", show), _on("jellyfin", season)]
+        rows += [_on("plex", {**show, "rating_key": "2947"}), _on("plex", {**season, "rating_key": "2982"})]
+        rows += [_on("plex", _episode(str(n), f"ep-{n}", added - timedelta(minutes=n))) for n in (1, 2)]
+
+        items = self._items(monkeypatch, rows, preferred_server_type="jellyfin")
+
+        assert [(i["media_type"], i["server_type"], i["rating_key"]) for i in items] == [("season", "plex", "2982")]
+
+    @pytest.mark.unit
     def test_the_preferred_server_id_settles_two_servers_of_the_same_type(self, monkeypatch, caplog):
         """media_server_id names one Plex server, so the copy kept must be on that one."""
         rows = [_on("plex", _movie("10", "m-1"), "srv-b"), _on("plex", _movie("99", "m-1"), "srv-a")]
@@ -1548,3 +1565,156 @@ class TestSeveralServers:
         items = self._items(monkeypatch, rows)
 
         assert [(i["media_type"], i["rating_key"]) for i in items] == [("episode", "jf-1-3"), ("season", "season-1")]
+
+
+class TestTitlesReportedEarlier:
+    """A copy landing on a second server after the first one's digest is not news."""
+
+    @staticmethod
+    def _copy(server_id, added_days_ago, removed_days_ago=None):
+        now = datetime.now(UTC)
+        removed = _iso(now - timedelta(days=removed_days_ago)) if removed_days_ago is not None else None
+        return {"server_id": server_id, "added_at": _iso(now - timedelta(days=added_days_ago)), "removed_at": removed}
+
+    @staticmethod
+    def _transport(rows, availability, **kwargs):
+        kwargs.setdefault("servers", ("srv-plex", "srv-jf"))
+        return FakeTransport([{"data": rows, "meta": {}}], media={"m-1": {"availability": availability}}, **kwargs)
+
+    def _items(self, monkeypatch, availability, **kwargs):
+        rows = [_on("jellyfin", _movie("jf-10", "m-1"), "srv-jf")]
+        return _client(self._transport(rows, availability, **kwargs), monkeypatch).get_items_added_since(_cutoff())
+
+    @pytest.mark.unit
+    def test_a_title_another_server_had_before_the_window_is_dropped(self, monkeypatch):
+        assert self._items(monkeypatch, [self._copy("srv-plex", 30), self._copy("srv-jf", 1)]) == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "availability",
+        [
+            pytest.param([("srv-jf", 1, None)], id="on this server only"),
+            pytest.param([("srv-jf", 30, None), ("srv-jf", 1, None)], id="an older copy on this same server"),
+            pytest.param([("srv-plex", 30, 20), ("srv-jf", 1, None)], id="the other copy was gone before the window"),
+            pytest.param([("srv-plex", 2, None), ("srv-jf", 1, None)], id="the other copy is as recent"),
+        ],
+    )
+    def test_a_title_new_to_every_server_is_kept(self, monkeypatch, availability):
+        items = self._items(monkeypatch, [self._copy(*copy) for copy in availability])
+
+        assert [i["rating_key"] for i in items] == ["jf-10"]
+
+    @pytest.mark.unit
+    def test_a_row_that_names_no_server_is_kept(self, monkeypatch):
+        """Nothing tells which of the copies is its own."""
+        rows = [{**_movie("10", "m-1"), "server_type": "plex"}]
+        transport = self._transport(rows, [self._copy("srv-jf", 30)])
+
+        assert len(_client(transport, monkeypatch).get_items_added_since(_cutoff())) == 1
+
+    @pytest.mark.unit
+    def test_a_copy_removed_during_the_window_still_counts(self, monkeypatch):
+        """A library moving from one server to another is not a week of new titles."""
+        assert self._items(monkeypatch, [self._copy("srv-plex", 30, 2), self._copy("srv-jf", 1)]) == []
+
+    @pytest.mark.unit
+    def test_only_the_episodes_another_server_lacked_are_reported(self, monkeypatch):
+        """Jellyfin catches up on a season: the two episodes Plex never had are the news."""
+        added = datetime.now(UTC) - timedelta(days=1)
+        rows = [
+            _on("jellyfin", _episode(f"jf-{n}", f"ep-{n}", added, "jf-season", "jf-show"), "srv-jf") for n in (1, 2, 3)
+        ]
+        media = {"ep-1": {"availability": [self._copy("srv-plex", 30)]}}
+        transport = FakeTransport([{"data": rows, "meta": {}}], media=media, servers=("srv-plex", "srv-jf"))
+
+        items = _client(transport, monkeypatch).get_items_added_since(_cutoff())
+
+        assert [(i["media_type"], i["rating_key"]) for i in items] == [("season", "jf-season")]
+        assert "/media/ep-1" in transport.calls
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("servers", "client_kwargs"),
+        [
+            pytest.param(("srv-jf",), {}, id="a single server"),
+            pytest.param(("srv-plex", "srv-jf"), {"server_id": "srv-jf"}, id="scoped to one server"),
+        ],
+    )
+    def test_availability_is_not_looked_up_without_another_server(self, monkeypatch, servers, client_kwargs):
+        rows = [_on("jellyfin", _movie("jf-10", "m-1"), "srv-jf")]
+        transport = self._transport(rows, [self._copy("srv-plex", 30)], servers=servers)
+
+        items = _client(transport, monkeypatch, **client_kwargs).get_items_added_since(_cutoff())
+
+        assert len(items) == 1
+        assert "/media/m-1" not in transport.calls
+
+    @pytest.mark.unit
+    def test_a_title_the_window_holds_on_both_servers_needs_no_lookup(self, monkeypatch):
+        rows = [_on("jellyfin", _movie("jf-10", "m-1"), "srv-jf"), _on("plex", _movie("10", "m-1"), "srv-plex")]
+        transport = self._transport(rows, [])
+
+        items = _client(transport, monkeypatch).get_items_added_since(_cutoff())
+
+        assert len(items) == 1
+        assert "/media/m-1" not in transport.calls
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("failing", ["/servers", "/media/m-1"])
+    def test_a_failed_lookup_keeps_the_title(self, monkeypatch, failing):
+        """Announcing twice beats not announcing."""
+        items = self._items(monkeypatch, [self._copy("srv-plex", 30)], fail_paths=(failing,))
+
+        assert len(items) == 1
+
+    @pytest.mark.unit
+    def test_a_show_whose_episodes_were_reported_earlier_does_not_resurface(self, monkeypatch):
+        """Plex catches up on a show Jellyfin has had for a month: its show and season rows are not news either."""
+        added = datetime.now(UTC) - timedelta(days=1)
+        rows = [_on("plex", _episode(str(n), f"ep-{n}", added), "srv-plex") for n in (1, 2)]
+        for server_type, show_key, season_key in (("plex", "2947", "2982"), ("jellyfin", "jf-show", "jf-season")):
+            show = {**_movie(show_key, SHOW_ID, title="Severance"), "media_type": "show"}
+            season = {**_movie(season_key, SEASON1_ID), "media_type": "season", "parent_rating_key": show_key}
+            rows += [_on(server_type, show), _on(server_type, season)]
+        media = {f"ep-{n}": {"availability": [self._copy("srv-jellyfin", 30)]} for n in (1, 2)}
+        transport = FakeTransport([{"data": rows, "meta": {}}], media=media, servers=("srv-plex", "srv-jellyfin"))
+
+        assert _client(transport, monkeypatch).get_items_added_since(_cutoff()) == []
+
+
+class TestRateLimit:
+    """Tracearr allows a key 240 requests a minute, which a large import can exceed."""
+
+    @staticmethod
+    def _limited(headers):
+        response = requests.Response()
+        response.status_code = 429
+        response.headers.update(headers)
+        return requests.HTTPError("429 Client Error", response=response)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("headers", "waited"),
+        [
+            pytest.param({"Retry-After": "37"}, [37], id="as long as asked"),
+            pytest.param({"Retry-After": "3600"}, [120], id="capped"),
+            pytest.param({"Retry-After": "soon"}, [1], id="unreadable, so the usual backoff"),
+            pytest.param({}, [1], id="unsaid, so the usual backoff"),
+        ],
+    )
+    def test_a_rate_limited_request_waits_before_its_retry(self, monkeypatch, headers, waited):
+        transport = FakeTransport([{"data": [], "meta": {}}])
+        answers = iter([self._limited(headers)])
+
+        def limited_once(*args, **kwargs):
+            error = next(answers, None)
+            if error:
+                raise error
+            return transport(*args, **kwargs)
+
+        client = _client(limited_once, monkeypatch)
+        sleeps = []
+        monkeypatch.setattr("src.tracearr_client.time.sleep", sleeps.append)
+
+        assert client.get_items_added_since(_cutoff()) == []
+        assert sleeps == waited
