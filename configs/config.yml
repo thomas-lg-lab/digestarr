@@ -73,8 +73,7 @@ tautulli_api_key: ${TAUTULLI_API_KEY}
 #
 # NOTE: Optional fields below use environment variable references.
 #       If you don't set an environment variable:
-#       - Undefined: silently uses default value (clean logs).
-#       - Empty string (e.g., DAYS_BACK=""): logs WARNING, uses default (possible mistake).
+#       - Undefined or empty (e.g., DAYS_BACK=""): uses the default value.
 #
 #       To override: Just set the environment variable in your deployment environment file
 #       (example: docker-compose.yml).
@@ -109,8 +108,9 @@ media_server_id: ${MEDIA_SERVER_ID}
 
 # Which server media_server_url points at: plex, jellyfin or emby
 # When Tracearr covers several servers, a title they share is reported once, from this one
-# Set it to plex when media_server_url is left to its default, which is Plex's
-# Default: jellyfin
+# Default: read from media_server_url - a server named in its host or path
+# (app.plex.tv, http://jellyfin:8096) or Plex's port 32400. A URL that tells neither,
+# such as http://192.0.2.10:8096, counts as jellyfin: set this field for it.
 media_server_type: ${MEDIA_SERVER_TYPE}
 
 # Tracearr's id of that server, only needed when Tracearr covers several servers of that type
